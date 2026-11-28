@@ -1,0 +1,17 @@
+{
+  "images" : [
+    {
+      "filename" : "Ledger.png",
+      "idiom" : "universal",
+      "platform" : "ios",
+      "size" : "1024x1024"
+    },
+    {
+      "filename" : "Ledger.png",
+      "idiom" : "mac",
+      "scale" : "2x",
+      "size" : "512x512"
+    }
+  ],
+  "info" : { "author" : "xcode", "version" : 1 }
+}

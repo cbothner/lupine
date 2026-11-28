@@ -1,0 +1,325 @@
+import Foundation
+
+@main
+struct LedgerChecks {
+    static func main() throws {
+        try parsing()
+        try filesAndReports()
+        try additionalFeatures()
+        let today = LedgerDates.parse("2025-11-28")!
+        let demo = SampleLedger.load(SampleLedger.text(today: today))
+        try check(demo.notices.isEmpty && demo.transactions.count == 201, "sample ledger books without notices")
+        print("Ledger checks passed")
+    }
+
+    static func parsing() throws {
+        try check(LedgerDates.parse("2024-02-29") != nil && LedgerDates.parse("2025-02-29") == nil, "calendar dates")
+        try check(Beancount.decimal("-(3.50 + 1) * 2") == -9, "amount expressions")
+        try check(Beancount.decimal("1,205.38") == Decimal(string: "1205.38"), "grouped decimals")
+        try check(Beancount.decimal("3 / 0") == nil && Beancount.decimal("1.2abc") == nil, "invalid expressions")
+        let source = """
+            2024-01-02 ! "\(escapeExample)" "Description; with semicolon" #trip ^booking ; comment
+              Assets:Broker  2.5 FUND {{1,205.00 CAD, 2023-12-31, "LOT,1"}}
+              Assets:Bank
+
+            2024-01-03 * "Exchange"
+              Assets:Bank  -50 USD @@ 65 CAD
+              Assets:Cash  65 CAD
+
+            2024-01-04 * "Currency hints"
+              Expenses:Food  4 CAD
+              Expenses:Food  6 USD
+              Assets:Cash  CAD
+              Assets:Bank  USD
+            """
+        var parsed = Beancount.parse(Data(source.utf8), path: "ledger.beancount")
+        LedgerBooking.finish(&parsed.document, checks: parsed.checks, method: parsed.booking)
+        try check(parsed.document.notices.isEmpty, "Beancount syntax, price weight and currency hints")
+        let trade = parsed.document.transactions.first
+        try check(trade?.payee == #"A "Coffee"; B"# && trade?.tags == ["#trip", "^booking"], "quoted header and tags")
+        try check(trade?.postings.first?.positions.first?.cost?.label == "LOT,1", "quoted lot label")
+        try check(trade?.postings.last?.units?.number == -1205, "total cost and inferred amount")
+        try check(parsed.document.transactions.last?.postings.last?.units?.number == -6, "multi-currency inference")
+    }
+
+    static let escapeExample = #"A \"Coffee\"; B"#
+
+    static func filesAndReports() throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let folder = workspace.appendingPathComponent("ledger", isDirectory: true)
+        let imports = folder.appendingPathComponent("imports/2025", isDirectory: true)
+        try FileManager.default.createDirectory(at: imports, withIntermediateDirectories: true)
+        let root = folder.appendingPathComponent("ledger.beancount")
+        let imported = imports.appendingPathComponent("bank.bean")
+        let beyond = workspace.appendingPathComponent("outside.bean")
+        let original = """
+            option "operating_currency" "CAD"
+            include "imports/**/*.bean"
+            include "../outside.bean"
+            include "external.bean"
+
+            2024-01-01 open Assets:Cash
+            2024-01-01 open Assets:Portfolio:FUND FUND "FIFO"
+            2024-01-01 open Income:Work
+            2024-01-01 open Expenses:Groceries
+            2024-01-01 open Equity:Opening
+            2025-01-01 pad Assets:Cash Equity:Opening
+            2025-01-02 balance Assets:Cash 1000.00 CAD
+            """
+        try Data(original.utf8).write(to: root)
+        let importText = """
+            include "../../prices.beancount"
+
+            2025-01-10 * "Payday"
+              Assets:Cash  500 CAD
+              Income:Work
+
+            2025-01-17 * "Buy"
+              Assets:Portfolio:FUND  4 FUND {100 CAD}
+              Assets:Cash
+
+            2025-02-04 * "Buy again"
+              Assets:Portfolio:FUND  2 FUND {120 CAD}
+              Assets:Cash
+
+            2025-02-05 * "Sell"
+              Assets:Portfolio:FUND  -5 FUND {} @ 130 CAD
+              Assets:Cash  650 CAD
+              Income:Gains
+
+            2025-02-07 * "Market" "Milk; tea"
+              receipt: "2025-02"
+              Expenses:Groceries  (12.50 + 2) * 2 CAD ; retain this comment
+              Assets:Cash
+
+            2025-02-09 * "Foreign cash"
+              Assets:Cash  30 EUR
+              Equity:Opening  -30 EUR
+              Assets:Cash  12 CHF
+              Equity:Opening  -12 CHF
+            """
+        let importedBytes = Data([0xEF, 0xBB, 0xBF]) + Data(importText.replacingOccurrences(of: "\n", with: "\r\n").utf8)
+        try importedBytes.write(to: imported)
+        try Data("""
+            2025-01-20 price FUND 107 CAD
+            2025-02-01 price USD 1.25 CAD
+            2025-02-02 price EUR 2 USD
+            2025-02-10 price FUND 150 CAD
+            2025-03-15 price FUND 300 CAD
+            """.utf8).write(to: folder.appendingPathComponent("prices.beancount"))
+        try Data("include \"not-mine.bean\"".utf8).write(to: beyond)
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("external.bean"), withDestinationURL: beyond)
+        let document = try LedgerFiles.load(folder: folder)
+        try check(document.files == ["ledger.beancount", "imports/2025/bank.bean", "prices.beancount"], "relative nested globs and include boundary")
+        try check(document.notices.count == 2 && document.notices.allSatisfy { $0.message.contains("outside") }, "out-of-folder and symlink escape notices")
+        try check(document.transactions.count == 7 && document.transactions.first?.flag == "P", "pad and balance fixture")
+        let period = LedgerPeriod(start: LedgerDates.parse("2025-02-01"), end: LedgerDates.parse("2025-02-28")!)
+        let cost = LedgerReports.make(document: document, period: period, mode: .cost, filter: "Assets:Portfolio")
+        try check(cost.netIncome.values == ["CAD": 101], "net income, FIFO gains and time filter")
+        try check(cost.netWorth.values == ["CAD": 1601, "EUR": 30, "CHF": 12], "cost basis plus prior balances")
+        try check(cost.journal.flatMap(\.rows).count == 2, "journal account and date filters")
+        try check(cost.sections[.assets]?.children.first(where: { $0.path == "Assets:Portfolio" })?.children.first?.totals.values == ["CAD": 120], "account tree keeps remaining costed lot")
+        let market = LedgerReports.make(document: document, period: period, mode: .market, filter: nil)
+        try check(market.netWorth.values == ["CAD": 1631, "EUR": 30, "CHF": 12], "market uses as-of price, not a future quote")
+        let cad = LedgerReports.make(document: document, period: period, mode: .cad, filter: nil)
+        try check(cad.netWorth.values == ["CAD": 1706, "CHF": 12], "cross-currency rates and explicit unconverted currency")
+        let usd = LedgerReports.make(document: document, period: period, mode: .usd, filter: nil)
+        try check(usd.netWorth.values == ["USD": Decimal(string: "1364.8")!, "CHF": 12], "inverse rates")
+        let january = LedgerPeriod(start: LedgerDates.parse("2025-01-01"), end: LedgerDates.parse("2025-01-31")!)
+        let jan = LedgerReports.make(document: document, period: january, mode: .market, filter: nil)
+        try check(jan.netWorth.values == ["CAD": 1528], "older chart uses older price")
+
+        let acquisition = try require(document.transactions.first(where: { $0.narration == "Buy" })?.source, "acquisition source")
+        try expectFailure("edit would invalidate a later lot reduction") {
+            try LedgerFiles.save(.replace(source: acquisition, text: acquisition.text.replacingOccurrences(of: "4 FUND", with: "2 FUND")),
+                                 in: folder, document: document)
+        }
+        let unchanged = try Data(contentsOf: imported)
+        try check(unchanged == importedBytes, "invalid historical edit leaves included file unchanged")
+
+        let source = try require(document.transactions.first(where: { $0.payee == "Market" })?.source, "transaction source")
+        let edited = source.text.replacingOccurrences(of: "(12.50 + 2) * 2 CAD", with: "30 CAD")
+        try LedgerFiles.save(.replace(source: source, text: edited), in: folder, document: document)
+        let updatedBytes = try Data(contentsOf: imported)
+        var expectedBytes = importedBytes
+        expectedBytes.replaceSubrange(source.bytes, with: (edited.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n").utf8)
+        try check(updatedBytes == expectedBytes, "source edit only replaces its transaction, preserving BOM, comments and CRLF")
+        try expectFailure("stale edit") { try LedgerFiles.save(.replace(source: source, text: edited), in: folder, document: document) }
+        let updated = try LedgerFiles.load(folder: folder)
+        let changed = try require(updated.transactions.first(where: { $0.payee == "Market" }), "edited transaction")
+        try check(changed.postings.first?.units?.number == 30, "read back edited included transaction")
+        let append = """
+            2025-02-15 * "Quick add"
+              Expenses:Groceries  7.59 CAD
+              Assets:Cash  -7.59 CAD
+            """
+        try LedgerFiles.save(.append(path: updated.root, text: append), in: folder, document: updated)
+        let after = try Data(contentsOf: root)
+        try check(after.starts(with: Data(original.utf8)) && after.suffix(Data(append.utf8).count + 1) == Data((append + "\n").utf8), "append preserves root bytes with no final newline")
+        try expectFailure("unbalanced append") {
+            try LedgerFiles.save(.append(path: updated.root, text: append.replacingOccurrences(of: "-7.59", with: "-7.39")), in: folder, document: updated)
+        }
+        try expectFailure("injected directive") {
+            try LedgerFiles.save(.append(path: updated.root, text: append + "\ninclude \"outside.beancount\""), in: folder, document: updated)
+        }
+        let afterFailures = try Data(contentsOf: root)
+        try check(afterFailures == after, "failed changes leave disk untouched")
+        let reloaded = try LedgerFiles.load(folder: folder)
+        try check(reloaded.transactions.contains { $0.narration == "Quick add" }, "append booked after reload")
+    }
+
+    static func additionalFeatures() throws {
+        let source = """
+            option "operating_currency" "CAD"
+            option "display_precision" "CAD:0.1"
+            option "inferred_tolerance_default" "CAD:0.01"
+            plugin "beancount.plugins.implicit_prices"
+            plugin "plugins.auto_open_subaccounts" "Income:Dividends:Taxable"
+            2024-01-01 custom "fava-option" "locale" "en_US"
+            2024-01-01 custom "fava-option" "collapse-pattern" "Income:Dividends:[^:]*:*"
+            2024-01-01 custom "fava-option" "collapse-pattern" "Equity:*"
+            2024-01-01 custom "acb-account" "Assets:BrokerA"
+            2024-01-01 custom "acb-account" "Assets:BrokerB"
+            2024-01-01 open Income:Dividends:Taxable CAD
+            2024-01-01 price USD 1.25 CAD
+            2024-01-02 * "Purchase"
+              Assets:BrokerA  10 FUND {100 CAD}
+              Assets:Cash
+            2024-02-01 custom "acb-residency" "Canada"
+            2024-02-01 custom "acb-opening-value" "Assets:BrokerA" "FUND" 800 USD
+              observed-quantity: 10.000
+            2024-02-02 price USD 1.3 CAD
+            2024-02-02 * "Purchase"
+              Assets:BrokerB  10 FUND {120 USD}
+              Assets:Cash
+            2024-03-01 * "Sell" "Partial disposition"
+              Assets:BrokerA  -5 FUND {} @ 200 CAD
+              Assets:Cash  1000 CAD
+              Income:Gains
+            2024-03-02 * "Transfer"
+              Assets:BrokerA  -3 FUND {100 CAD}
+              Assets:BrokerB  3 FUND {100 CAD}
+            2024-03-03 * "Return of capital"
+              Income:ReturnOfCapital:Taxable:FUND  -40 CAD
+              Assets:Cash
+            2024-03-04 * "Grant"
+              Assets:Unvested  10 SHOP.UNVEST
+              Equity:Grants  -10 SHOP.UNVEST
+            2024-03-04 price SHOP.UNVEST 0 CAD
+            2024-03-05 price FUND 210 CAD
+            2024-03-06 * "Round-off under configured tolerance"
+              Expenses:Fees  1.20 CAD
+              Assets:Cash  -1.19 CAD
+            2024-03-06 * "Dividend"
+              Income:Dividends:Taxable:FUND  -2.00 CAD
+              Assets:Cash
+            2024-03-07 * "Multiple currencies with one omitted posting"
+              Assets:Small  4 CAD
+              Assets:Small  3 USD
+              Equity:OpeningBalances
+            """
+        var parsed = Beancount.parse(Data(source.utf8), path: "ledger.beancount")
+        LedgerBooking.finish(&parsed.document, checks: parsed.checks)
+        let document = parsed.document
+        try check(document.notices.isEmpty, "supported plugins, zero quotes and configured tolerance")
+        try check(document.accounts["Income:Dividends:Taxable:FUND"]?.opened == LedgerDates.parse("2024-01-01"), "auto-open subaccounts")
+        try check(document.prices.contains { $0.implicit && $0.currency == "FUND" && $0.quote.number == 200 }, "implicit sale quote")
+        try check(document.transactions.last?.postings.count == 4, "bare posting inferred for each currency")
+        try check(document.transactions.first(where: { $0.payee == "Sell" })?.headline == "Sell • Partial disposition", "journal heading")
+        try check(document.presentation.format.number(Decimal(string: "1.268")!, currency: "CAD", signed: true) == "+1.3", "ledger format with signed rounding")
+        try check(LedgerAccountNames.short("Expenses:FoodAndDrinkOrDessert") == "Food and Drink or Dessert" &&
+            LedgerAccountNames.short("Expenses:MadeByMisha") == "Made By Misha", "account name humanization")
+        try check(LedgerAccountNames.short("Assets:1234RueExemple") == "1234 Rue Exemple" &&
+            LedgerAccountNames.breadcrumb("Assets:1234RueExemple") == "Assets › 1234 Rue Exemple", "numeric address prefix")
+        let period = LedgerPeriod(start: LedgerDates.parse("2024-03-01"), end: LedgerDates.parse("2024-03-31")!)
+        var prices = LedgerPriceBook(prices: document.prices, operating: document.operatingCurrencies)
+        for _ in 0..<3 {
+            try check(prices.rate("SHOP.UNVEST", "CAD", on: period.end) == 0, "explicit zero survives cached conversion")
+            try check(prices.rate("SHOP.UNVEST", "USD", on: period.end) == 0, "zero survives conversion through CAD")
+            try check(prices.rate("CAD", "SHOP.UNVEST", on: period.end) == nil, "no reciprocal of zero")
+        }
+        let acb = LedgerACB.analyze(document, period: period, roots: document.acb.accountRoots, prices: &prices)
+        try check(acb.issue == nil && acb.pools["FUND"]?.units == 15 && acb.pools["FUND"]?.basis == 1880, "pooled CAD cost with residency FX, transfer and ROC")
+        try check(acb.realized.values["CAD"] == 360, "realized CAD gains use pooled basis")
+        let market = LedgerReports.make(document: document, period: period, mode: .market, filter: nil, gainBasis: .acb)
+        try check(market.comparison?.unrealized.values["CAD"] == 1270, "unrealized ACB gain")
+        try check(market.defaultCollapsed.contains("Equity") && market.defaultCollapsed.contains("Income:Dividends:Taxable") &&
+                  !market.defaultCollapsed.contains("Assets"), "Fava-style collapse pattern search and expanded defaults")
+        try check(market.points.contains { ($0.income.values["CAD"] ?? 0) < 0 }, "income chart preserves credit signs")
+        let cad = LedgerReports.make(document: document, period: period, mode: .cad, filter: nil)
+        let assets = try require(cad.sections[.assets], "assets report")
+        try check(assets.children.map(\.path) == assets.children.map(\.path).sorted(), "alphabetical accounts")
+        try check(assets.children.first { $0.path == "Assets:Unvested" }?.totals.values == ["CAD": 0], "zero-valued position reports as CAD, not units")
+        let lots = LedgerReports.make(document: document, period: period, mode: .market, filter: nil)
+        try check(lots.comparison?.realized.values["CAD"] == 500, "realized FIFO gain uses disposed lot cost")
+
+        func opening(with dust: String) -> LedgerACB {
+            let resident = SampleLedger.load(Data("""
+                2024-01-01 * "Purchase"
+                  Assets:BrokerA  2 FUND {15 CAD}
+                  Assets:Cash  -30 CAD
+                2024-01-01 * "Small holding"
+                  Assets:BrokerB  \(dust) FUND {0 CAD}
+                  Equity:Opening  0 CAD
+                2024-02-01 custom "acb-residency" "Canada"
+                2024-02-01 custom "acb-opening-value" "Assets:BrokerA" "FUND" 42 CAD
+                  observed-quantity: 2.000
+                """.utf8))
+            var quotes = LedgerPriceBook(prices: resident.prices, operating: [])
+            return LedgerACB.analyze(resident, period: period, roots: ["Assets:BrokerA", "Assets:BrokerB"], prices: &quotes)
+        }
+        let reconstructed = opening(with: "0.000241")
+        try check(reconstructed.issue == nil && reconstructed.pools["FUND"]?.basis == 42 &&
+                  reconstructed.pools["FUND"]?.units == Decimal(string: "2.000241"), "residency retains units rounded to zero on the opening snapshot")
+        try check(opening(with: "0.01").issue != nil, "ACB rejects material holdings without opening FMV")
+
+        let fractionalLots = SampleLedger.load(Data("""
+            2024-01-01 * "Total cost purchase"
+              Assets:Broker  0.987654 FUND {{30.01 USD}}
+              Assets:Cash  -30.01 USD
+            2024-01-02 * "Sale using the exact Beancount lot rate"
+              Assets:Broker  -0.5 FUND {30.38513487516883442987118971 USD, 2024-01-01} @ 40 USD
+              Assets:Cash  20.00 USD
+              Income:Gains
+            """.utf8))
+        try check(fractionalLots.notices.isEmpty && fractionalLots.transactions.count == 2,
+                  "total-cost lots use Beancount's decimal context for later reductions")
+        let split = SampleLedger.load(Data("""
+            2024-01-01 * "Buy"
+              Assets:Broker  10 FUND {100 CAD}
+              Assets:Cash
+            2024-01-02 * "Stock split"
+              Assets:Broker  20 FUND {50 CAD}
+              Assets:Broker  -10 FUND {}
+            """.utf8))
+        try check(split.notices.isEmpty && split.transactions.last?.postings.last?.positions.first?.cost?.rate.number == 100,
+                  "split books reduction against pre-transaction inventory")
+
+        var legs = [LedgerDraftPosting(account: "Expenses:Food", quantity: "4,50", currency: "CAD"),
+                    LedgerDraftPosting(account: "Expenses:Tax", quantity: "0,50", currency: "CAD"),
+                    LedgerDraftPosting(account: "Assets:Wallet", currency: "CAD", negative: true)]
+        try check(LedgerDraft.fill(legs, decimalSeparator: ",")?.amount == -5, "form remainder for a split")
+        legs[2].quantity = "5"
+        try check(LedgerDraft.status(legs, decimalSeparator: ",") == .balanced, "three-leg draft balances")
+        legs[2].currency = "USD"
+        try check(!LedgerDraft.status(legs, decimalSeparator: ",").canSave, "equal numbers in different currencies do not balance")
+        legs[2].quantity = "4"
+        legs[2].annotation = "@ 1.25 CAD"
+        try check(LedgerDraft.status(legs, decimalSeparator: ",") == .balanced, "posting @ price balances by weight")
+    }
+
+    static func require<T>(_ value: T?, _ message: String) throws -> T {
+        guard let value else { throw LedgerFileError("Check failed: \(message)") }
+        return value
+    }
+
+    static func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
+        guard value() else { throw LedgerFileError("Check failed: \(message)") }
+    }
+
+    static func expectFailure(_ message: String, _ work: () throws -> Void) throws {
+        do { try work() } catch { return }
+        try check(false, message)
+    }
+}

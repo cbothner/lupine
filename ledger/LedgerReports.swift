@@ -1,0 +1,275 @@
+import Foundation
+
+struct LedgerAccountRow: Identifiable, Sendable {
+    let path: String
+    let totals: LedgerTotals
+    let gains: LedgerTotals
+    let children: [LedgerAccountRow]
+    let currencies: Set<String>
+
+    var id: String { path }
+    var label: String { LedgerAccountNames.short(path) }
+}
+
+enum LedgerAccountNames {
+    static func short(_ path: String) -> String {
+        String(path.split(separator: ":").last ?? "")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: #"([\p{Ll}\p{N}])(\p{Lu})"#, with: "$1 $2", options: .regularExpression)
+            .replacingOccurrences(of: #"(\p{Lu})(\p{Lu}\p{Ll})"#, with: "$1 $2", options: .regularExpression)
+            .split(separator: " ").map { word in
+                let lower = word.lowercased()
+                return lower == "and" || lower == "or" ? lower : String(word)
+            }.joined(separator: " ")
+    }
+
+    static func breadcrumb(_ path: String) -> String {
+        path.split(separator: ":").map { short(String($0)) }.joined(separator: " › ")
+    }
+}
+
+struct LedgerChartPoint: Identifiable, Sendable {
+    var date: Date
+    var income = LedgerTotals()
+    var expenses = LedgerTotals()
+    var netWorth = LedgerTotals()
+
+    var id: Date { date }
+}
+
+struct LedgerJournalRow: Identifiable, Sendable {
+    var transaction: LedgerTransaction
+    var summary: LedgerAmount?
+    var id: String { transaction.id }
+}
+
+struct LedgerJournalDay: Identifiable, Sendable {
+    var date: Date
+    var rows: [LedgerJournalRow]
+    var id: Date { date }
+}
+
+struct LedgerMarketComparison: Sendable {
+    var basis: LedgerGainBasis
+    var unrealized = LedgerTotals()
+    var realized = LedgerTotals()
+    var issue: String?
+}
+
+struct LedgerReport: Sendable {
+    var sections: [LedgerCategory: LedgerAccountRow] = [:]
+    var points: [LedgerChartPoint] = []
+    var journal: [LedgerJournalDay] = []
+    var preferredCurrency = "CAD"
+    var format = LedgerFormat.standard
+    var defaultCollapsed: Set<String> = []
+    var comparison: LedgerMarketComparison?
+
+    var netIncome: LedgerTotals {
+        var result = sections[.income]?.totals ?? LedgerTotals()
+        if let expenses = sections[.expenses]?.totals { result.add(expenses, factor: -1) }
+        return result
+    }
+
+    var netWorth: LedgerTotals { points.last?.netWorth ?? LedgerTotals() }
+
+    func currencies(balance: Bool, target: String?) -> [String] {
+        var codes = Set<String>()
+        for category in (balance ? [.assets, .liabilities, .equity] : [.income, .expenses]) as [LedgerCategory] {
+            if let section = sections[category] { codes.formUnion(section.totals.values.keys) }
+        }
+        for point in points {
+            if balance { codes.formUnion(point.netWorth.values.keys) }
+            else {
+                codes.formUnion(point.income.values.keys)
+                codes.formUnion(point.expenses.values.keys)
+            }
+        }
+        if let target { codes.insert(target) }
+        if codes.isEmpty { codes.insert(preferredCurrency) }
+        return codes.sorted { a, b in
+            if a == preferredCurrency { return b != preferredCurrency }
+            if b == preferredCurrency { return false }
+            return a < b
+        }
+    }
+}
+
+enum LedgerReports {
+    private struct Holding: Hashable {
+        let currency: String
+        let cost: LedgerLotCost?
+
+        init(_ position: LedgerPosition) {
+            currency = position.units.currency
+            cost = position.cost
+        }
+    }
+
+    private typealias Inventory = [Holding: Decimal]
+
+    static func make(document: LedgerDocument, period: LedgerPeriod, mode: LedgerValueMode, filter: String?,
+                     gainBasis: LedgerGainBasis = .lots, acbRoots: Set<String> = []) -> LedgerReport {
+        var prices = LedgerPriceBook(prices: mode == .cost ? [] : document.prices, operating: document.operatingCurrencies)
+        var report = LedgerReport(preferredCurrency: mode.currency ?? document.operatingCurrencies.first ?? "CAD",
+                                  format: document.presentation.format)
+        let start = min(period.end, period.start ?? document.transactions.first?.date ?? period.end)
+        let days = max(1, (LedgerDates.calendar.dateComponents([.day], from: start, to: period.end).day ?? 0) + 1)
+        let step = max(1, (days + 7) / 8)
+        let ends = stride(from: step, to: days, by: step).map { LedgerDates.adding($0 - 1, to: start) } + [period.end]
+        report.points = ends.map { LedgerChartPoint(date: $0) }
+
+        var accounts: [String: LedgerTotals] = [:]
+        var holdings: [String: Inventory] = [:]
+        var acrossBalanceSheet: Inventory = [:]
+        var realized = LedgerTotals()
+        let categories = document.accounts.keys.reduce(into: [String: LedgerCategory]()) { $0[$1] = document.category(of: $1) }
+        var index = 0
+        for (bucket, end) in ends.enumerated() {
+            while index < document.transactions.count, document.transactions[index].date <= end {
+                if index % 256 == 0 && Task.isCancelled { return report }
+                let tx = document.transactions[index]
+                index += 1
+                let inPeriod = period.includes(tx.date)
+                var journalValue = LedgerTotals()
+                var matching = 0
+                for post in tx.postings {
+                    let category = categories[post.account] ?? document.category(of: post.account)
+                    let isFlow = category == .income || category == .expenses
+                    if !isFlow, category != nil {
+                        for position in post.positions {
+                            let holding = Holding(position)
+                            holdings[post.account, default: [:]][holding, default: 0] += position.units.number
+                            if category != .equity { acrossBalanceSheet[holding, default: 0] += position.units.number }
+                        }
+                    }
+                    guard inPeriod else { continue }
+                    if isFlow, let category {
+                        let value = positionsValue(post.positions, date: tx.date, mode: mode, prices: &prices)
+                        accounts[post.account, default: .init()].add(value, factor: category.displaySign)
+                        if category == .income { report.points[bucket].income.add(value) }
+                        else { report.points[bucket].expenses.add(value) }
+                    }
+                    if mode == .market && gainBasis == .lots && post.reducesLot, let quote = post.unitPrice {
+                        realized.add(bookedGain(post.positions, at: quote, prices: &prices))
+                    }
+                    if let filter, LedgerDocument.contains(post.account, in: filter) {
+                        matching += 1
+                        journalValue.add(positionsValue(post.positions, date: tx.date, mode: mode, prices: &prices))
+                    }
+                }
+                if inPeriod && (filter == nil || matching > 0) {
+                    // A filtered subtotal is useful for splits or where valuation changes the
+                    // amount; the postings themselves always display the actual signed units.
+                    let amounts = journalValue.amounts(preferred: nil)
+                    let summary = amounts.count == 1 && (matching > 1 || mode != .cost) ? amounts.first : nil
+                    if report.journal.last?.date != tx.date { report.journal.append(.init(date: tx.date, rows: [])) }
+                    report.journal[report.journal.count - 1].rows.append(.init(transaction: tx, summary: summary))
+                }
+            }
+            report.points[bucket].netWorth = inventoryValue(acrossBalanceSheet, date: end, mode: mode, prices: &prices)
+        }
+        report.journal.reverse()
+        for i in report.journal.indices { report.journal[i].rows.reverse() }
+
+        var gains: [String: LedgerTotals] = [:]
+        if mode == .market {
+            if gainBasis == .acb {
+                let roots = acbRoots.isEmpty ? document.acb.accountRoots : acbRoots
+                let acb = LedgerACB.analyze(document, period: period, roots: roots, prices: &prices)
+                gains = acb.gains(on: period.end, prices: &prices)
+                report.comparison = .init(basis: .acb, realized: acb.issue == nil ? acb.realized : .init(), issue: acb.issue)
+            } else {
+                for (account, inventory) in holdings where categories[account] == .assets || categories[account] == .liabilities {
+                    var net = LedgerTotals()
+                    for (holding, number) in inventory where number != 0 {
+                        if let cost = holding.cost, let quote = prices.marketRate(holding.currency, preferred: cost.rate.currency, on: period.end),
+                           let rate = prices.rate(cost.rate.currency, quote.currency, on: cost.date) {
+                            net.add(.init(number: number * (quote.number - cost.rate.number * rate), currency: quote.currency), keepZero: true)
+                        }
+                    }
+                    if !net.values.isEmpty { gains[account] = net }
+                }
+                report.comparison = .init(basis: .lots, realized: realized)
+            }
+            for gain in gains.values { report.comparison?.unrealized.add(gain) }
+        }
+
+        for (account, inventory) in holdings {
+            accounts[account] = inventoryValue(inventory, date: period.end, mode: mode, prices: &prices)
+                .signed(categories[account]?.displaySign ?? 1)
+        }
+
+        var subtotals: [String: LedgerTotals] = [:]
+        var subgains: [String: LedgerTotals] = [:]
+        var childPaths: [String: Set<String>] = [:]
+        let activePaths = Set(accounts.keys).union(gains.keys)
+        for account in activePaths {
+            let total = accounts[account, default: .init()]
+            let gain = gains[account, default: .init()]
+            guard !total.values.isEmpty || !gain.values.isEmpty else { continue }
+            var lineage = ""
+            for component in account.split(separator: ":") {
+                let next = lineage.isEmpty ? String(component) : lineage + ":" + component
+                childPaths[lineage, default: []].insert(next)
+                subtotals[next, default: .init()].add(total)
+                subgains[next, default: .init()].add(gain)
+                lineage = next
+            }
+        }
+        func node(_ path: String) -> LedgerAccountRow {
+            let children = (childPaths[path] ?? []).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending ||
+                ($0.localizedCaseInsensitiveCompare($1) == .orderedSame && $0 < $1) }.map(node)
+            let totals = subtotals[path, default: .init()]
+            let gains = subgains[path, default: .init()]
+            let currencies = children.reduce(into: Set(totals.values.keys)) { $0.formUnion($1.currencies) }
+            return .init(path: path, totals: totals, gains: gains, children: children, currencies: currencies)
+        }
+        for category in LedgerCategory.allCases { report.sections[category] = node(document.root(for: category)) }
+        report.defaultCollapsed = document.presentation.collapsed(in: Set(childPaths.keys))
+        return report
+    }
+
+    private static func positionsValue(_ positions: [LedgerPosition], date: Date, mode: LedgerValueMode, prices: inout LedgerPriceBook) -> LedgerTotals {
+        positions.reduce(into: LedgerTotals()) { total, position in
+            let value = value(Holding(position), position.units.number, date: date, mode: mode, prices: &prices)
+            total.add(value, keepZero: value.number == 0 && position.units.number != 0)
+        }
+    }
+
+    private static func inventoryValue(_ inventory: Inventory, date: Date, mode: LedgerValueMode, prices: inout LedgerPriceBook) -> LedgerTotals {
+        var total = LedgerTotals()
+        for (holding, units) in inventory where units != 0 {
+            let value = value(holding, units, date: date, mode: mode, prices: &prices)
+            total.add(value, keepZero: value.number == 0)
+        }
+        return total
+    }
+
+    private static func value(_ holding: Holding, _ qty: Decimal, date: Date, mode: LedgerValueMode, prices: inout LedgerPriceBook) -> LedgerAmount {
+        let code = holding.currency
+        let units = LedgerAmount(number: qty, currency: code)
+        let cost = holding.cost.map { LedgerAmount(number: qty * $0.rate.number, currency: $0.rate.currency) }
+        if mode == .cost { return cost ?? units }
+        if let destination = mode.currency, let rate = prices.rate(code, destination, on: date) {
+            return .init(number: qty * rate, currency: destination)
+        }
+        let uncostedCash = holding.cost == nil && prices.isMoney(code)
+        let quote = uncostedCash ? nil : prices.marketRate(code, preferred: holding.cost?.rate.currency, on: date)
+        let base = quote.map { LedgerAmount(number: qty * $0.number, currency: $0.currency) } ?? cost ?? units
+        if let destination = mode.currency, let rate = prices.rate(base.currency, destination, on: date) {
+            return .init(number: base.number * rate, currency: destination)
+        }
+        return base
+    }
+
+    private static func bookedGain(_ positions: [LedgerPosition], at quote: LedgerAmount, prices: inout LedgerPriceBook) -> LedgerTotals {
+        var total = LedgerTotals()
+        for position in positions {
+            guard let cost = position.cost,
+                  let rate = prices.rate(cost.rate.currency, quote.currency, on: cost.date) else { continue }
+            total.add(.init(number: -position.units.number * (quote.number - cost.rate.number * rate), currency: quote.currency), keepZero: true)
+        }
+        return total
+    }
+}
