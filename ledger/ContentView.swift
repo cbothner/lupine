@@ -10,48 +10,13 @@ struct ContentView: View {
         var categories: [LedgerCategory] { self == .income ? [.income, .expenses] : [.assets, .liabilities, .equity] }
     }
 
-    private enum Sheet: Identifiable {
-        case add, dates, notices, acbAccounts, transaction(LedgerTransaction)
-        var id: String {
-            switch self {
-            case .add: "add"
-            case .dates: "dates"
-            case .notices: "notices"
-            case .acbAccounts: "acb-accounts"
-            case .transaction(let tx): tx.id
-            }
-        }
-    }
-
-    private struct Request: Hashable, Sendable {
-        var sourceID: Int
-        var revision: Int
-        var period: LedgerPeriod
-        var mode: LedgerValueMode
-        var account: String?
-        var basis: LedgerGainBasis
-        var acbRoots: Set<String>
-    }
-
     @Environment(\.scenePhase) private var scenePhase
     @State private var store = LedgerStore()
+    @State private var reports = ReportBuilder()
     @State private var tab: Tab
-    @State private var range = LedgerRange.month
-    @State private var mode = LedgerValueMode.cost
-    @State private var account: String?
     @State private var today = LedgerDates.calendar.startOfDay(for: .now)
-    @State private var custom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
-    @State private var chartCurrency: String?
-    @State private var disclosure: [String: Bool] = [:]
-    @State private var gainBasis = LedgerGainBasis.lots
-    @State private var acbOverride: Set<String>?
-    @State private var sheet: Sheet?
     @State private var pickingFolder = false
-    @State private var snapshot: (request: Request, report: LedgerReport)?
-    @State private var reportJob: Task<LedgerReport?, Never>?
-    @State private var initializedSource: Int?
-    @State private var journalAnchor: Date?
-
+    @State private var acbSelection: (source: Int, roots: Set<String>?)?
     private let previewSample: Bool
 
     init(tab: Tab = .income, previewSample: Bool = false) {
@@ -59,63 +24,33 @@ struct ContentView: View {
         self.previewSample = previewSample
     }
 
-    private var period: LedgerPeriod {
-        range.period(today: range == .all ? max(today, store.document?.transactions.last?.date ?? today) : today, custom: custom)
-    }
-
-    private var acbRoots: Set<String> { acbOverride ?? store.document?.acb.accountRoots ?? [] }
     private var acbKey: String? { store.folder.map { "ledger.acb-accounts:" + $0.standardizedFileURL.path } }
-
-    private var request: Request {
-        .init(sourceID: store.sourceID, revision: store.revision, period: period, mode: mode, account: account, basis: gainBasis, acbRoots: acbRoots)
-    }
-
-    private var presented: (request: Request, report: LedgerReport)? {
-        guard snapshot?.request.sourceID == store.sourceID else { return nil }
-        // A different account is a new Journal query, not a refresh of the visible one.
-        if tab == .journal && snapshot?.request.account != account { return nil }
-        return snapshot
+    private var acbRoots: Set<String> {
+        let selected = acbSelection?.source == store.sourceID ? acbSelection?.roots : nil
+        return selected ?? store.document?.acb.accountRoots ?? []
     }
 
     var body: some View {
-        let request = request
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                header.padding(.bottom, 12)
-                if let presented { page(presented.report, request: presented.request) }
-                else { openingPanel }
-            }
-            .scrollTargetLayout()
-            .padding(.horizontal, LedgerStyle.margin)
-            .padding(.bottom, 12)
-        }
-        .scrollIndicators(.hidden)
-        .refreshable { await store.refresh() }
-        .scrollPosition(id: $journalAnchor, anchor: .top)
-        .id("\(store.sourceID):" + tab.rawValue + (tab == .journal ? account ?? "" : ""))
-        .frame(maxWidth: 640)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            tabs.overlay(alignment: .top) {
-                if presented != nil {
-                    reportStatus
-                        .padding(.horizontal, LedgerStyle.margin)
-                        .padding(.bottom, 8)
-                        .alignmentGuide(.top) { $0[.bottom] }
-                }
+        TabView(selection: $tab) {
+            ForEach(Tab.allCases) { item in
+                LedgerTab(tab: item, isActive: tab == item, store: store, reports: reports, today: today, acbRoots: acbRoots,
+                          openFolder: { pickingFolder = true }, saveACBRoots: saveACBRoots)
+                    .tabItem { Label(item.rawValue, systemImage: item.icon) }
+                    .tag(item)
             }
         }
+        // A new source must never inherit a navigation route, modal, or scroll position.
+        // A revision on the same source deliberately does not change this identity.
+        .id(store.sourceID)
         .background(LedgerStyle.background.ignoresSafeArea())
         .foregroundStyle(LedgerStyle.ink)
         .tint(LedgerStyle.accent)
-        .environment(\.ledgerFormat, presented?.report.format ?? .standard)
         .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let folder): Task { await store.connect(folder) }
             case .failure(let error): store.errorMessage = error.localizedDescription
             }
         }
-        .sheet(item: $sheet, content: sheetView)
         .alert("Ledger", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
             Button("OK", role: .cancel) { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "") }
@@ -123,26 +58,9 @@ struct ContentView: View {
             if previewSample { await store.exploreSample() }
             else { await store.restore() }
         }
-        .task(id: request) {
-            let previous = reportJob
-            previous?.cancel()
-            guard let document = store.document else { return }
-            // Await the canceled predecessor before CPU work, even if it is still unwinding.
-            let job = Task.detached(priority: .userInitiated) { () -> LedgerReport? in
-                _ = await previous?.value
-                guard !Task.isCancelled else { return nil }
-                return LedgerReports.make(document: document, period: request.period, mode: request.mode, filter: request.account,
-                                          gainBasis: request.basis, acbRoots: request.acbRoots)
-            }
-            reportJob = job
-            let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
-            guard !Task.isCancelled, self.request == request, let report else { return }
-            if tab == .journal {
-                if let fallback = LedgerJournalAnchor.fallback(for: journalAnchor, surviving: report.journal.map(\.date)) {
-                    journalAnchor = fallback
-                } else if report.journal.isEmpty { journalAnchor = nil }
-            }
-            snapshot = (request, report)
+        .onChange(of: store.revision) { _, _ in
+            guard store.document != nil, acbSelection?.source != store.sourceID else { return }
+            acbSelection = (store.sourceID, acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) })
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -150,162 +68,247 @@ struct ContentView: View {
                 Task { await store.refresh() }
             }
         }
-        .onChange(of: store.sourceID) { _, _ in
-            account = nil
-            disclosure.removeAll()
-            chartCurrency = nil
-            journalAnchor = nil
-            gainBasis = .lots
-            acbOverride = nil
-            sheet = nil
-            initializeSource()
-        }
-        .onChange(of: store.revision) { _, _ in initializeSource() }
-        .onChange(of: tab) { _, _ in journalAnchor = nil }
-        .onChange(of: account) { _, _ in journalAnchor = nil }
     }
 
-    private func initializeSource() {
-        guard let document = store.document, initializedSource != store.sourceID else { return }
-        initializedSource = store.sourceID
-        acbOverride = acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) }
-        if store.folder != nil && range == .month && !document.transactions.isEmpty && !document.transactions.contains(where: { period.includes($0.date) }) {
-            range = .all
+    private func saveACBRoots(_ roots: Set<String>) {
+        acbSelection = (store.sourceID, roots)
+        if let acbKey { UserDefaults.standard.set(roots.sorted(), forKey: acbKey) }
+    }
+}
+
+private struct ReportScope: Hashable, Sendable {
+    var source: Int
+    var period: LedgerPeriod
+    var mode: LedgerValueMode
+    var basis: LedgerGainBasis
+    var acbRoots: Set<String>
+
+    var modeLabel: String { mode == .market ? "Market · \(basis.rawValue)" : mode.label }
+}
+
+private struct ReportRequest: Hashable, Sendable {
+    var scope: ReportScope
+    var revision: Int
+    var account: String? = nil
+}
+
+private struct AccountRoute: Hashable {
+    var path: String
+    var scope: ReportScope
+}
+
+private typealias ReportSnapshot = (request: ReportRequest, report: LedgerReport)
+
+@MainActor private final class ReportBuilder {
+    private var job: Task<LedgerReport?, Never>?
+    private var lastUnfiltered: ReportSnapshot?
+
+    func report(for request: ReportRequest, document: LedgerDocument) async -> LedgerReport? {
+        guard !Task.isCancelled else { return nil }
+        if let lastUnfiltered, lastUnfiltered.request == request { return lastUnfiltered.report }
+        let previous = job
+        previous?.cancel()
+        let job = Task.detached(priority: .userInitiated) { () -> LedgerReport? in
+            // A canceled predecessor may still be unwinding. Serialize builds even when
+            // the user switches screens while a report is still being prepared.
+            _ = await previous?.value
+            guard !Task.isCancelled else { return nil }
+            let scope = request.scope
+            return LedgerReports.make(document: document, period: scope.period, mode: scope.mode, filter: request.account,
+                                      gainBasis: scope.basis, acbRoots: scope.acbRoots)
+        }
+        self.job = job
+        let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+        guard !Task.isCancelled, !job.isCancelled, let report else { return nil }
+        // The unfiltered report backs both statements and Journal when their queries match.
+        if request.account == nil { lastUnfiltered = (request, report) }
+        return report
+    }
+}
+
+private struct LedgerTab: View {
+    let tab: ContentView.Tab
+    let isActive: Bool
+    let store: LedgerStore
+    let reports: ReportBuilder
+    let today: Date
+    let acbRoots: Set<String>
+    let openFolder: () -> Void
+    let saveACBRoots: (Set<String>) -> Void
+
+    private enum Sheet: Identifiable {
+        case add(account: String?, source: Int), dates, notices, acbAccounts
+        case transaction(LedgerTransaction, format: LedgerFormat, source: Int)
+
+        var id: String {
+            switch self {
+            case .add: "add"
+            case .dates: "dates"
+            case .notices: "notices"
+            case .acbAccounts: "acb-accounts"
+            case .transaction(let tx, _, _): tx.id
+            }
         }
     }
 
-    private var sourceLabel: String {
-        if store.isSample { return "Sample ledger" }
-        if let document = store.document { return document.root }
-        return "No ledger open"
+    @State private var path: [AccountRoute] = []
+    @State private var snapshot: ReportSnapshot?
+    @State private var range = LedgerRange.month
+    @State private var custom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
+    @State private var mode = LedgerValueMode.cost
+    @State private var gainBasis = LedgerGainBasis.lots
+    @State private var chartCurrency: String?
+    @State private var disclosure: [String: Bool] = [:]
+    @State private var sheet: Sheet?
+    @State private var initialized = false
+    @State private var journalAnchor: Date?
+
+    private var period: LedgerPeriod {
+        let end = range == .all ? max(today, store.document?.transactions.last?.date ?? today) : today
+        return range.period(today: end, custom: custom)
+    }
+
+    private var request: ReportRequest {
+        let basis: LedgerGainBasis = mode == .market ? gainBasis : .lots
+        return .init(scope: .init(source: store.sourceID, period: period, mode: mode, basis: basis,
+                                  acbRoots: basis == .acb ? acbRoots : []), revision: store.revision)
+    }
+
+    private var presented: ReportSnapshot? {
+        guard snapshot?.request.scope.source == store.sourceID else { return nil }
+        return snapshot
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            surface
+                .ledgerNavigationTitle(tab.rawValue)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { sourceMenu }
+                    if let document = store.document, !document.notices.isEmpty {
+                        ToolbarItem {
+                            Button { sheet = .notices } label: {
+                                Label("Ledger notices: \(document.notices.count)", systemImage: "exclamationmark.triangle")
+                                    .labelStyle(.iconOnly)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                        }
+                    }
+                    ToolbarItem(placement: .primaryAction) { addButton(nil, source: store.sourceID) }
+                }
+                .navigationDestination(for: AccountRoute.self) { route in
+                    if route.scope.source == store.sourceID {
+                        AccountPage(route: route, balance: tab == .balance, store: store, reports: reports, today: today, isActive: isActive) { tx, format in
+                            openTransaction(tx, format: format, source: route.scope.source)
+                        }
+                        .toolbar { ToolbarItem(placement: .primaryAction) { addButton(route.path, source: route.scope.source) } }
+                    }
+                }
+        }
+        .sheet(item: $sheet, content: sheetView)
+        .onChange(of: store.revision, initial: true) { _, _ in
+            guard let document = store.document, !initialized else { return }
+            if store.folder != nil, !document.transactions.isEmpty, !document.transactions.contains(where: { period.includes($0.date) }) {
+                range = .all
+            }
+            initialized = true
+        }
+        .task(id: isActive && path.isEmpty ? request : nil) {
+            let request = request
+            guard isActive, path.isEmpty, snapshot?.request != request, let document = store.document,
+                  let report = await reports.report(for: request, document: document), !Task.isCancelled, self.request == request else { return }
+            if tab == .journal { restoreAnchor(&journalAnchor, days: report.journal) }
+            snapshot = (request, report)
+        }
+    }
+
+    private var surface: some View {
+        let presented = presented
+        return LedgerPage(store: store, hasReport: presented != nil, preparing: presented?.request != request) {
+            if tab == .journal {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        masthead
+                        if let presented {
+                            Text(presented.request.scope.period.activityLabel)
+                                .font(.caption).foregroundStyle(LedgerStyle.muted).padding(.bottom, 5)
+                            LedgerRegister(days: presented.report.journal, today: today, canWrite: store.canWrite) {
+                                openTransaction($0, format: presented.report.format, source: presented.request.scope.source)
+                            }
+                        } else { openingPanel }
+                    }
+                    .scrollTargetLayout()
+                    .ledgerPageMargins()
+                }
+                .scrollPosition(id: $journalAnchor, anchor: .top)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        masthead
+                        if let presented { statement(presented.report, scope: presented.request.scope) }
+                        else { openingPanel }
+                    }
+                    .ledgerPageMargins()
+                }
+            }
+        }
+        .environment(\.ledgerFormat, presented?.report.format ?? .standard)
+    }
+
+    private var masthead: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let document = store.document {
+                Text(verbatim: store.isSample ? "Sample ledger" : document.root)
+                    .font(.caption.weight(.medium)).foregroundStyle(LedgerStyle.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            LedgerPageTitle(title: tab.title)
+            if store.document != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) {
+                        periodMenu.fixedSize()
+                        if tab != .journal { valuation.fixedSize() }
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        periodMenu
+                        if tab != .journal { valuation }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder private var openingPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
+            LedgerRule().padding(.bottom, 6)
             switch store.state {
             case .starting, .opening:
-                loadingLabel("Opening ledger…")
+                LedgerLoadingLabel(title: "Opening ledger…")
             case .ready, .stale:
-                loadingLabel("Preparing report…")
+                LedgerLoadingLabel(title: "Preparing report…")
             case .empty:
                 Text("No ledger open").font(.headline)
-                Text("Choose your ledger folder in Files.")
-                    .font(.subheadline).foregroundStyle(LedgerStyle.muted)
-                Button { pickingFolder = true } label: {
-                    Text("Open ledger folder").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                }
-                Button { Task { await store.exploreSample() } } label: {
-                    Text("Explore sample").font(.subheadline).frame(minHeight: 44)
-                }
+                Text("Choose your ledger folder in Files.").font(.subheadline).foregroundStyle(LedgerStyle.muted)
+                Button(action: openFolder) { Text("Open Ledger Folder").frame(minHeight: 44) }
+                Button { Task { await store.exploreSample() } } label: { Text("Explore Sample").frame(minHeight: 44) }
             case .failed(let message):
                 Text("Couldn’t open ledger").font(.headline)
                 Text(message).font(.subheadline).foregroundStyle(LedgerStyle.muted)
-                HStack(spacing: 20) {
-                    Button { Task { await store.retry() } } label: {
-                        Text("Retry").frame(minWidth: 44, minHeight: 44)
-                    }
-                    Button { pickingFolder = true } label: {
-                        Text("Choose Folder").frame(minHeight: 44)
-                    }
-                }
-                .font(.subheadline.weight(.semibold))
+                Button { Task { await store.retry() } } label: { Text("Retry").frame(minWidth: 44, minHeight: 44) }
+                Button(action: openFolder) { Text("Choose Folder").frame(minHeight: 44) }
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .ledgerPanel()
-    }
-
-    private func loadingLabel(_ title: String) -> some View {
-        HStack(spacing: 10) {
-            ProgressView().tint(LedgerStyle.accent).accessibilityHidden(true)
-            Text(title).font(.subheadline).foregroundStyle(LedgerStyle.muted)
-        }
-        .frame(minHeight: 44)
-        .accessibilityElement(children: .combine)
-    }
-
-    @ViewBuilder private var reportStatus: some View {
-        if case .stale(let message) = store.state {
-            statusPanel("Couldn’t reload ledger. Showing the last loaded report. Changes are unavailable.\n" + message,
-                        busy: store.isBusy, retry: true)
-        } else if store.isBusy {
-            statusPanel("Updating ledger… Showing the last loaded report.", busy: true)
-        } else if presented?.request != request {
-            statusPanel("Preparing report…", busy: true)
-        }
-    }
-
-    private func statusPanel(_ message: String, busy: Bool, retry: Bool = false) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            if busy { ProgressView().tint(LedgerStyle.accent).accessibilityHidden(true) }
-            Text(message).font(.footnote).fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if retry {
-                Button { Task { await store.retry() } } label: {
-                    Text("Retry").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(store.isBusy)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: 604)
-        .ledgerPanel(radius: 12)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 9) {
-                sourceMenu
-                Spacer(minLength: 5)
-                if let document = store.document, !document.notices.isEmpty {
-                    Button { sheet = .notices } label: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 14, weight: .medium)).foregroundStyle(LedgerStyle.clay)
-                            .frame(width: 35, height: 38)
-                    }
-                    .buttonStyle(LedgerPress())
-                    .accessibilityLabel("Ledger notices: \(document.notices.count)")
-                }
-                if store.isSample && store.document != nil {
-                    Button { pickingFolder = true } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "folder").font(.system(size: 13, weight: .medium))
-                            Text("Open").font(.footnote.weight(.semibold))
-                        }
-                        .padding(.horizontal, 10).frame(height: 36)
-                        .foregroundStyle(LedgerStyle.accent)
-                        .background(LedgerStyle.surface, in: RoundedRectangle(cornerRadius: 11))
-                        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(LedgerStyle.line))
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(LedgerPress())
-                    .disabled(store.isBusy)
-                    .accessibilityLabel("Open ledger folder")
-                }
-            }
-            Text(tab.title)
-                .font(.system(.largeTitle, design: .serif).weight(.medium))
-                .tracking(-0.95)
-                .lineLimit(1).minimumScaleFactor(0.64)
-                .accessibilityAddTraits(.isHeader)
-            if store.document != nil {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { periodMenu; valuation }
-                    VStack(alignment: .leading, spacing: 6) { periodMenu; valuation }
-                }
-                if tab == .journal, let account { accountChip(account) }
-            }
-        }
-        .padding(.top, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.subheadline.weight(.semibold))
+        .padding(.top, 12)
     }
 
     private var sourceMenu: some View {
         Menu {
-            Button { pickingFolder = true } label: { Label("Open Folder…", systemImage: "folder") }
+            Button(action: openFolder) { Label("Open Folder…", systemImage: "folder") }
             if store.folder != nil {
                 Button { Task { await store.refresh() } } label: { Label("Reload", systemImage: "arrow.clockwise") }
                 Button { store.disconnect() } label: { Label("Close Ledger", systemImage: "xmark") }
@@ -314,21 +317,12 @@ struct ContentView: View {
                 Button { sheet = .notices } label: { Label("Ledger Notices", systemImage: "exclamationmark.triangle") }
             }
         } label: {
-            HStack(spacing: 8) {
-                LedgerMark()
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text("Ledger").font(.subheadline.weight(.semibold)).foregroundStyle(LedgerStyle.ink)
-                        Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(LedgerStyle.faint)
-                    }
-                    Text(sourceLabel)
-                        .font(.caption2).foregroundStyle(LedgerStyle.muted).lineLimit(1)
-                }
-            }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            Label("Ledger Files", systemImage: "folder")
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel(sourceLabel)
-        .accessibilityHint("Ledger files and settings")
+        .accessibilityLabel("Ledger files and settings")
         .disabled(store.isBusy)
     }
 
@@ -346,9 +340,9 @@ struct ContentView: View {
                 }
             }
         } label: {
-            filterChip(range == .custom ? "Custom dates" : range.rawValue, symbol: "calendar")
+            filterLabel(range == .custom ? "Custom dates" : range.rawValue, symbol: "calendar")
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .ledgerInlineMenu()
         .accessibilityLabel("Period: \(range.rawValue)")
     }
 
@@ -374,121 +368,71 @@ struct ContentView: View {
                 }
             }
         } label: {
-            filterChip(mode == .market && gainBasis == .acb ? "Market · ACB" : mode.rawValue, symbol: "scale.3d")
+            filterLabel(mode == .market && gainBasis == .acb ? "Market · ACB" : mode.rawValue, symbol: "scale.3d")
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Display: \(mode.label)")
+        .ledgerInlineMenu()
+        .accessibilityLabel("Display: \(request.scope.modeLabel)")
     }
 
-    private func filterChip(_ title: String, symbol: String) -> some View {
+    private func filterLabel(_ title: String, symbol: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(LedgerStyle.accent)
-            Text(title).font(.footnote.weight(.medium)).lineLimit(1)
-            Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(LedgerStyle.faint)
+            Image(systemName: symbol).font(.subheadline)
+            Text(title).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(LedgerStyle.faint)
         }
-        .foregroundStyle(LedgerStyle.ink)
-        .padding(.horizontal, 10).frame(height: 36)
-        .ledgerPanel(radius: 9)
-        .frame(minHeight: 43).contentShape(Rectangle())
+        .foregroundStyle(LedgerStyle.accent)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
     }
 
-    private func accountChip(_ path: String) -> some View {
-        Button { account = nil } label: {
-            HStack(spacing: 6) {
-                Text(LedgerAccountNames.breadcrumb(path)).font(.caption.weight(.medium)).lineLimit(1)
-                Image(systemName: "xmark.circle.fill").font(.system(size: 11, weight: .semibold))
-            }
-            .padding(.horizontal, 9).padding(.vertical, 6)
-            .foregroundStyle(LedgerStyle.accent)
-            .background(LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(LedgerPress())
-        .accessibilityLabel("Clear account filter: \(LedgerAccountNames.breadcrumb(path))")
-    }
-
-    @ViewBuilder private func page(_ report: LedgerReport, request: Request) -> some View {
-        if tab == .journal {
-            if report.journal.isEmpty {
-                ContentUnavailableView("No transactions", systemImage: "text.alignleft")
-                    .foregroundStyle(LedgerStyle.muted).padding(.top, 34)
-            }
-            ForEach(report.journal) { day in
-                JournalDayView(day: day, showYear: !LedgerDates.calendar.isDate(day.date, equalTo: today, toGranularity: .year), filter: request.account) {
-                    sheet = .transaction($0)
-                }
-                .padding(.bottom, 12)
-            }
-        } else {
-            ReportCard(report: report, balance: tab == .balance, period: request.period, mode: request.mode, selectedCurrency: $chartCurrency)
-                .padding(.bottom, 10)
-            ForEach(tab.categories, id: \.self) { category in
-                if let root = report.sections[category] {
-                    AccountTable(category: category, root: root, preferred: report.preferredCurrency,
-                                 defaults: report.defaultCollapsed, overrides: $disclosure) { path in
-                        account = path
-                        tab = .journal
-                    }
+    @ViewBuilder private func statement(_ report: LedgerReport, scope: ReportScope) -> some View {
+        LedgerRule()
+        StatementSummary(report: report, balance: tab == .balance, period: scope.period, mode: scope.mode, selectedCurrency: $chartCurrency)
+        ForEach(tab.categories, id: \.self) { category in
+            if let root = report.sections[category] {
+                AccountTable(root: root, preferred: report.preferredCurrency, defaults: report.defaultCollapsed, overrides: $disclosure) { account in
+                    path.append(.init(path: account, scope: scope))
                 }
             }
         }
     }
 
-    private var tabs: some View {
-        HStack(spacing: 5) {
-            ForEach(Tab.allCases) { item in
-                Button { tab = item } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: item.icon).font(.system(size: 13, weight: .semibold))
-                        Text(item.rawValue).font(.caption.weight(tab == item ? .semibold : .medium)).lineLimit(1)
-                    }
-                    .foregroundStyle(tab == item ? LedgerStyle.accent : LedgerStyle.muted)
-                    .frame(maxWidth: .infinity, minHeight: 35)
-                    .background {
-                        if tab == item { RoundedRectangle(cornerRadius: 9).fill(LedgerStyle.mint) }
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(LedgerPress())
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(tab == item ? .isSelected : [])
-            }
-            Button { sheet = .add } label: {
-                Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(LedgerStyle.chartInk)
-                    .frame(width: 37, height: 37)
-                    .background(LedgerStyle.pine, in: RoundedRectangle(cornerRadius: 11))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(LedgerPress())
-            .disabled(!store.canWrite || store.isBusy)
-            .accessibilityLabel("Add transaction")
+    private func openTransaction(_ transaction: LedgerTransaction, format: LedgerFormat, source: Int) {
+        guard source == store.sourceID else { return }
+        sheet = .transaction(transaction, format: format, source: source)
+    }
+
+    private func addButton(_ account: String?, source: Int) -> some View {
+        Button {
+            guard source == store.sourceID else { return }
+            sheet = .add(account: account, source: source)
+        } label: {
+            Label("Add transaction", systemImage: "plus")
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
-        .padding(.horizontal, LedgerStyle.margin)
-        .padding(.vertical, 4)
-        .frame(maxWidth: 640)
-        .frame(maxWidth: .infinity)
-        .background(LedgerStyle.surface.ignoresSafeArea(edges: .bottom))
-        .overlay(alignment: .top) { Rectangle().fill(LedgerStyle.line).frame(height: 1).allowsHitTesting(false) }
+        .disabled(!store.canWrite)
     }
 
     @ViewBuilder private func sheetView(_ sheet: Sheet) -> some View {
         switch sheet {
-        case .add:
-            if let document = store.document {
-                let sourceID = store.sourceID
-                TransactionForm(document: document, sample: store.isSample, account: tab == .journal ? account : nil) {
-                    try await save($0, sourceID: sourceID)
+        case .add(let account, let source):
+            if source == store.sourceID, let document = store.document {
+                TransactionForm(document: document, sample: store.isSample, account: account) {
+                    try await save($0, sourceID: source)
                 }
+                .environment(\.ledgerFormat, document.presentation.format)
                 .safeAreaInset(edge: .bottom) { writeStatus }
             }
-        case .transaction(let tx):
-            let sourceID = store.sourceID
-            TransactionSheet(transaction: tx, canWrite: store.canWrite && !store.isBusy) {
-                try await save($0, sourceID: sourceID)
+        case .transaction(let tx, let format, let source):
+            if source == store.sourceID {
+                TransactionSheet(transaction: tx, canWrite: store.canWrite) {
+                    try await save($0, sourceID: source)
+                }
+                .environment(\.ledgerFormat, format)
+                .safeAreaInset(edge: .bottom) { writeStatus }
             }
-            .safeAreaInset(edge: .bottom) { writeStatus }
         case .dates:
             DateRangeSheet(initial: custom) { value in custom = value; range = .custom }
         case .notices:
@@ -496,9 +440,8 @@ struct ContentView: View {
         case .acbAccounts:
             if let document = store.document {
                 ACBAccountsSheet(document: document, initial: acbRoots.isEmpty ? LedgerACB.suggestedAccounts(in: document) : acbRoots) { selected in
-                    acbOverride = selected
+                    saveACBRoots(selected)
                     gainBasis = .acb
-                    if let acbKey { UserDefaults.standard.set(selected.sorted(), forKey: acbKey) }
                 }
             }
         }
@@ -506,24 +449,174 @@ struct ContentView: View {
 
     @ViewBuilder private var writeStatus: some View {
         if case .stale = store.state {
-            HStack(alignment: .top, spacing: 10) {
-                Text("Changes are unavailable until the ledger reloads successfully. Your draft is kept open.")
-                    .font(.footnote).foregroundStyle(LedgerStyle.clay)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button { Task { await store.retry() } } label: {
-                    Text("Retry").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(store.isBusy)
-            }
-            .padding(LedgerStyle.margin).background(LedgerStyle.surface)
+            LedgerStatusPanel(message: "Changes are unavailable until the ledger reloads successfully. Your draft is kept open.", store: store, retry: true)
+                .padding(.horizontal, LedgerStyle.margin)
         }
     }
 
     private func save(_ change: LedgerFiles.Change, sourceID: Int) async throws {
-        guard sourceID == store.sourceID, store.canWrite, !store.isBusy else {
+        guard sourceID == store.sourceID, store.canWrite else {
             throw LedgerFileError("The ledger is unavailable for changes. Retry loading it, then save your draft again.")
         }
         try await store.save(change)
+    }
+}
+
+private struct AccountPage: View {
+    let route: AccountRoute
+    let balance: Bool
+    let store: LedgerStore
+    let reports: ReportBuilder
+    let today: Date
+    let isActive: Bool
+    let open: (LedgerTransaction, LedgerFormat) -> Void
+    @State private var snapshot: ReportSnapshot?
+    @State private var anchor: Date?
+
+    private var request: ReportRequest { .init(scope: route.scope, revision: store.revision, account: route.path) }
+
+    var body: some View {
+        let report = snapshot?.report
+        let name = LedgerAccountNames.short(route.path)
+        LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        LedgerPageTitle(title: name)
+                        LedgerAccountPath(path: route.path)
+                            .font(.subheadline.monospaced()).foregroundStyle(LedgerStyle.muted)
+                        Text("Includes subaccounts · \(route.scope.modeLabel)")
+                            .font(.caption).foregroundStyle(LedgerStyle.muted)
+                    }
+                    .padding(.top, 8).padding(.bottom, 16)
+                    if let report {
+                        AccountSummary(row: report.account(at: route.path), balance: balance, period: route.scope.period, preferred: report.preferredCurrency)
+                        VStack(alignment: .leading, spacing: 5) {
+                            LedgerRule().padding(.bottom, 4)
+                            Text("Activity").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                            if balance {
+                                Text(route.scope.period.activityLabel).font(.subheadline).foregroundStyle(LedgerStyle.muted)
+                            }
+                        }
+                        .padding(.top, 18).padding(.bottom, 6)
+                        LedgerRegister(days: report.journal, today: today, account: route.path, canWrite: store.canWrite) { tx in
+                            open(tx, report.format)
+                        }
+                    } else { LedgerLoadingLabel(title: "Preparing account…") }
+                }
+                .scrollTargetLayout()
+                .ledgerPageMargins()
+            }
+            .scrollPosition(id: $anchor, anchor: .top)
+        }
+        .environment(\.ledgerFormat, report?.format ?? .standard)
+        .ledgerNavigationTitle("Account")
+        .task(id: isActive ? request : nil) {
+            let request = request
+            guard isActive, route.scope.source == store.sourceID, snapshot?.request != request, let document = store.document,
+                  let report = await reports.report(for: request, document: document), !Task.isCancelled, self.request == request else { return }
+            restoreAnchor(&anchor, days: report.journal)
+            snapshot = (request, report)
+        }
+    }
+}
+
+private func restoreAnchor(_ anchor: inout Date?, days: [LedgerJournalDay]) {
+    if days.isEmpty { anchor = nil }
+    else if let next = LedgerJournalAnchor.fallback(for: anchor, surviving: days.map(\.date)) { anchor = next }
+}
+
+private struct LedgerPage<Content: View>: View {
+    let store: LedgerStore
+    let hasReport: Bool
+    let preparing: Bool
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        content
+            .scrollIndicators(.hidden)
+            .refreshable { await store.refresh() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(LedgerStyle.background.ignoresSafeArea())
+            .overlay(alignment: .bottom) {
+                if hasReport {
+                    status.padding(.horizontal, LedgerStyle.margin).padding(.bottom, 8)
+                }
+            }
+            #if os(iOS)
+            .toolbarBackground(LedgerStyle.background, for: .navigationBar)
+            #endif
+    }
+
+    @ViewBuilder private var status: some View {
+        if case .stale(let message) = store.state {
+            LedgerStatusPanel(message: "Couldn’t reload ledger. Showing the last loaded report. Changes are unavailable.\n" + message,
+                              store: store, busy: store.isBusy, retry: true)
+        } else if store.isBusy {
+            LedgerStatusPanel(message: "Updating ledger… Showing the last loaded report.", store: store, busy: true)
+        } else if preparing {
+            LedgerStatusPanel(message: "Preparing report…", store: store, busy: true)
+        }
+    }
+}
+
+private struct LedgerStatusPanel: View {
+    var message: String
+    let store: LedgerStore
+    var busy = false
+    var retry = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                label.fixedSize()
+                if retry { retryButton }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                label
+                if retry { retryButton }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: LedgerStyle.readableWidth, alignment: .leading)
+        .ledgerPanel(radius: 10)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var label: some View {
+        HStack(alignment: .top, spacing: 8) {
+            if busy { ProgressView().accessibilityHidden(true) }
+            Text(message).font(.footnote).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var retryButton: some View {
+        Button { Task { await store.retry() } } label: {
+            Text("Retry").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
+        }
+        .disabled(store.isBusy)
+    }
+}
+
+private struct LedgerLoadingLabel: View {
+    var title: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView().accessibilityHidden(true)
+            Text(title).font(.subheadline).foregroundStyle(LedgerStyle.muted)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private extension View {
+    func ledgerPageMargins() -> some View {
+        padding(.horizontal, LedgerStyle.margin)
+            .padding(.bottom, 18)
+            .frame(maxWidth: LedgerStyle.readableWidth)
+            .frame(maxWidth: .infinity)
     }
 }
 

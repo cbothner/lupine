@@ -6,25 +6,22 @@ import AppKit
 #endif
 
 enum LedgerStyle {
-    static let background = adaptive(0xF4F6F1, 0x121914)
-    static let surface = adaptive(0xFEFFFC, 0x1B251F)
-    static let inset = adaptive(0xEDF0E9, 0x252F28)
-    static let line = adaptive(0xE1E7DE, 0x303D34)
-    static let ink = adaptive(0x182922, 0xEEF5EB)
-    static let muted = adaptive(0x53655A, 0xACBCAD)
-    static let faint = adaptive(0x687C70, 0x8B9F92)
-    static let accent = adaptive(0x206149, 0x9EE4BC)
-    static let mint = adaptive(0xDCEEE0, 0x254534)
-    static let clay = adaptive(0x955236, 0xF1B292)
+    static let background = adaptive(0xF8F7F1, 0x171C18)
+    static let surface = adaptive(0xFEFDF8, 0x202821)
+    static let inset = adaptive(0xEEEFE6, 0x282F27)
+    static let line = adaptive(0xDDDCD1, 0x384439)
+    static let ink = adaptive(0x192A22, 0xF2F2E7)
+    static let muted = adaptive(0x526055, 0xB4C1B4)
+    static let faint = adaptive(0x687468, 0x9FAEA0)
+    static let accent = adaptive(0x235C43, 0xA4DDB4)
+    static let mint = adaptive(0xDFEDE0, 0x254534)
+    static let clay = adaptive(0x914832, 0xF1B292)
     static let peach = adaptive(0xF9E9DF, 0x402D24)
 
-    static let pine = Color(hex: 0x102C23)
-    static let pineLight = Color(hex: 0x1C4132)
-    static let chartText = Color(hex: 0xC7DCD0)
-    static let chartInk = Color(hex: 0xF4FFF6)
-    static let chartMint = Color(hex: 0x9DE5B7)
-    static let chartPeach = Color(hex: 0xF3B498)
-    static let margin: CGFloat = 18
+    static let plotIncome = adaptive(0x4D7B62, 0x8EC7A4)
+    static let plotExpenses = adaptive(0xA65C45, 0xE3A488)
+    static let margin: CGFloat = 20
+    static let readableWidth: CGFloat = 640
 
     private static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
         #if canImport(UIKit)
@@ -42,38 +39,6 @@ enum LedgerStyle {
 extension Color {
     fileprivate init(hex: UInt32) {
         self.init(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255, blue: Double(hex & 255) / 255)
-    }
-}
-
-struct LedgerMark: View {
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 11).fill(LedgerStyle.mint)
-            Canvas { context, _ in
-                var outline = Path()
-                outline.move(to: CGPoint(x: 11, y: 9))
-                outline.addLine(to: CGPoint(x: 23, y: 9))
-                outline.addQuadCurve(to: CGPoint(x: 25, y: 11), control: CGPoint(x: 25, y: 9))
-                outline.addLine(to: CGPoint(x: 25, y: 25))
-                outline.addQuadCurve(to: CGPoint(x: 23, y: 27), control: CGPoint(x: 25, y: 27))
-                outline.addLine(to: CGPoint(x: 11, y: 27))
-                outline.addQuadCurve(to: CGPoint(x: 9, y: 25), control: CGPoint(x: 9, y: 27))
-                outline.addLine(to: CGPoint(x: 9, y: 11))
-                outline.addQuadCurve(to: CGPoint(x: 11, y: 9), control: CGPoint(x: 9, y: 9))
-                outline.closeSubpath()
-                context.stroke(outline, with: .color(LedgerStyle.accent), style: StrokeStyle(lineWidth: 1.35, lineJoin: .round))
-                var grid = Path()
-                for y in [14.0, 18, 22] {
-                    grid.move(to: CGPoint(x: 13, y: y))
-                    grid.addLine(to: CGPoint(x: 15, y: y))
-                    grid.move(to: CGPoint(x: 18, y: y))
-                    grid.addLine(to: CGPoint(x: 21, y: y))
-                }
-                context.stroke(grid, with: .color(LedgerStyle.accent), style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
-            }
-        }
-        .frame(width: 35, height: 35)
-        .accessibilityHidden(true)
     }
 }
 
@@ -106,22 +71,42 @@ struct LedgerAmountText: View {
     var tint = LedgerStyle.ink
     var quiet = false
     var column = false
+    var font: Font?
     @Environment(\.ledgerFormat) private var format
+    @ScaledMetric(relativeTo: .caption2) private var codeWidth = 28.0
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text(format.number(amount.number, currency: amount.currency, signed: signed))
-                .font(prominent ? .subheadline.weight(.semibold) : quiet ? .caption : .footnote.weight(.medium))
-                .monospacedDigit().foregroundStyle(tint).layoutPriority(1)
+        ViewThatFits(in: .horizontal) {
             if showCode {
-                Text(verbatim: amount.currency)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(LedgerStyle.muted)
-                    .frame(minWidth: column ? 29 : nil, alignment: .leading)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    number.fixedSize()
+                    code.fixedSize()
+                }
+            } else {
+                number.fixedSize()
             }
+            VStack(alignment: .trailing, spacing: 2) {
+                number
+                if showCode { code }
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .lineLimit(1).minimumScaleFactor(0.72)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(format.amount(amount, signed: signed))
+    }
+
+    private var number: some View {
+        Text(format.number(amount.number, currency: amount.currency, signed: signed))
+            .font(font ?? (prominent ? .subheadline.weight(.semibold) : quiet ? .caption : .footnote.weight(.medium)))
+            .monospacedDigit().foregroundStyle(tint)
+            .multilineTextAlignment(.trailing)
+    }
+
+    private var code: some View {
+        Text(verbatim: amount.currency)
+            .font(.system(.caption2, design: .monospaced).weight(.medium))
+            .foregroundStyle(LedgerStyle.muted)
+            .frame(minWidth: column ? codeWidth : nil, alignment: .leading)
     }
 }
 
@@ -154,7 +139,52 @@ struct LedgerAmounts: View {
     }
 }
 
+struct LedgerPageTitle: View {
+    var title: String
+
+    var body: some View {
+        Text(verbatim: title)
+            .font(.system(.largeTitle, design: .serif).weight(.medium))
+            .tracking(-0.7)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct LedgerAccountPath: View {
+    var path: String
+
+    var body: some View {
+        Text(verbatim: path.replacingOccurrences(of: ":", with: ":\u{200B}"))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(Text(verbatim: path))
+    }
+}
+
+extension LedgerPeriod {
+    var activityLabel: String {
+        guard let start else { return "Through \(end.ledgerDayLabel)" }
+        guard start != end else { return end.ledgerDayLabel }
+        let formatter = DateIntervalFormatter()
+        formatter.calendar = LedgerDates.calendar
+        formatter.dateTemplate = "yMMMd"
+        return formatter.string(from: start, to: end)
+    }
+}
+
+extension Date {
+    var ledgerDayLabel: String { formatted(.dateTime.year().month(.abbreviated).day()) }
+}
+
 extension View {
+    func ledgerInlineMenu() -> some View {
+        #if os(macOS)
+        menuStyle(.borderlessButton).menuIndicator(.hidden)
+        #else
+        self
+        #endif
+    }
+
     func ledgerPanel(radius: CGFloat = 17) -> some View {
         background(LedgerStyle.surface, in: RoundedRectangle(cornerRadius: radius))
             .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(LedgerStyle.line, lineWidth: 1).allowsHitTesting(false))

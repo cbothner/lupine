@@ -1,92 +1,146 @@
 import SwiftUI
 
-struct JournalDayView: View {
-    var day: LedgerJournalDay
-    var showYear: Bool
-    var filter: String?
+/// Journal and account activity use the same unabridged register.
+struct LedgerRegister: View {
+    var days: [LedgerJournalDay]
+    var today: Date
+    var account: String? = nil
+    var canWrite: Bool
     var open: (LedgerTransaction) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                let dateStyle = Date.FormatStyle.dateTime.month(.abbreviated).day()
-                Text(day.date.formatted(showYear ? dateStyle.year() : dateStyle))
-                    .font(.caption.weight(.semibold)).foregroundStyle(LedgerStyle.ink)
-                Text(day.date.formatted(.dateTime.weekday(.abbreviated)))
-                    .font(.caption).foregroundStyle(LedgerStyle.faint)
-            }
-            .padding(.leading, 3)
-            .accessibilityAddTraits(.isHeader)
-            VStack(spacing: 0) {
+        if days.isEmpty {
+            Text(account == nil ? "No transactions in this period." : "No activity for this account in this period.")
+                .font(.subheadline).foregroundStyle(LedgerStyle.muted)
+                .padding(.vertical, 18)
+        }
+        ForEach(days) { day in
+            VStack(alignment: .leading, spacing: 0) {
+                dateHeading(day.date)
                 ForEach(day.rows) { row in
-                    if row.id != day.rows.first?.id {
-                        Rectangle().fill(LedgerStyle.line).frame(height: 1).padding(.leading, 13)
-                    }
                     Button { open(row.transaction) } label: {
-                        JournalEntryView(row: row, filter: filter)
+                        JournalEntryView(row: row, account: account)
                     }
                     .buttonStyle(LedgerPress())
+                    .accessibilityHint(canWrite && row.transaction.source != nil ? "Opens transaction details, where you can edit it." : "Opens transaction details.")
+                    .accessibilityInputLabels(["Open \(row.transaction.headline)"])
+                    .accessibilityAction(named: Text("Open transaction")) { open(row.transaction) }
+                    if row.id != day.rows.last?.id { LedgerRule() }
                 }
             }
-            .ledgerPanel(radius: 15)
+            .padding(.top, 2)
+            .id(day.date)
         }
+    }
+
+    private func dateHeading(_ date: Date) -> some View {
+        let dateStyle = Date.FormatStyle.dateTime.month(.abbreviated).day()
+        let showYear = !LedgerDates.calendar.isDate(date, equalTo: today, toGranularity: .year)
+        return VStack(alignment: .leading, spacing: 7) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(date.formatted(showYear ? dateStyle.year() : dateStyle)).fontWeight(.semibold).fixedSize()
+                    Text(date.formatted(.dateTime.weekday(.abbreviated))).foregroundStyle(LedgerStyle.muted).fixedSize()
+                }
+                Text(date.formatted(showYear ? dateStyle.year() : dateStyle)).fontWeight(.semibold)
+            }
+            .font(.caption)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(date.formatted(.dateTime.weekday(.wide).year().month(.wide).day()))
+            .accessibilityAddTraits(.isHeader)
+            LedgerRule().accessibilityHidden(true)
+        }
+        .padding(.top, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 private struct JournalEntryView: View {
     var row: LedgerJournalRow
-    var filter: String?
+    var account: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if row.transaction.flag == "!" {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .font(.caption2).foregroundStyle(LedgerStyle.clay)
+                        .font(.caption).foregroundStyle(LedgerStyle.clay)
                         .accessibilityLabel("Pending")
                 }
                 Text(verbatim: row.transaction.headline)
                     .font(.subheadline.weight(.semibold)).foregroundStyle(LedgerStyle.ink)
-                    .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
-                Spacer(minLength: 2)
-                if let summary = row.summary {
-                    LedgerAmountText(amount: summary, signed: true, tint: LedgerStyle.muted, quiet: true)
-                        .accessibilityHint("Filtered account subtotal")
-                }
-                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(LedgerStyle.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(LedgerStyle.faint)
                     .accessibilityHidden(true)
             }
-            VStack(spacing: 3) {
-                ForEach(row.transaction.postings.indices, id: \.self) { index in
-                    let posting = row.transaction.postings[index]
-                    PostingLine(posting: posting, focused: filter.map { LedgerDocument.contains(posting.account, in: $0) } ?? false)
+            ForEach(row.transaction.postings.indices, id: \.self) { index in
+                let posting = row.transaction.postings[index]
+                PostingLine(posting: posting, focused: account.map { LedgerDocument.contains(posting.account, in: $0) } ?? false)
+            }
+            if let summary = row.summary {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        subtotalLabel.fixedSize()
+                        Spacer(minLength: 0)
+                        subtotal(summary).fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        subtotalLabel
+                        subtotal(summary).frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.vertical, 9)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+
+    private var subtotalLabel: some View {
+        Text("Account subtotal").font(.caption).foregroundStyle(LedgerStyle.muted)
+    }
+
+    private func subtotal(_ amount: LedgerAmount) -> some View {
+        LedgerAmountText(amount: amount, signed: true, tint: LedgerStyle.muted, quiet: true, column: true)
     }
 }
 
 private struct PostingLine: View {
     let posting: LedgerPosting
     var focused = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(verbatim: posting.account.replacingOccurrences(of: ":", with: ":\u{200B}"))
-                .font(.caption.weight(focused ? .semibold : .regular))
-                .foregroundStyle(focused ? LedgerStyle.accent : LedgerStyle.muted)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(posting.account)
-            Spacer(minLength: 0)
-            if let amount = posting.units {
-                LedgerAmountText(amount: amount, signed: true, quiet: true, column: true)
-                    .frame(maxWidth: 152, alignment: .trailing)
-                    .fixedSize(horizontal: true, vertical: false)
+        if let units = posting.units {
+            ViewThatFits(in: .horizontal) {
+                if !typeSize.isAccessibilitySize {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        path.fixedSize()
+                        Spacer(minLength: 0)
+                        amount(units).fixedSize()
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    path
+                    amount(units).frame(maxWidth: .infinity, alignment: .trailing)
+                }
             }
+            .accessibilityElement(children: .combine)
+        } else {
+            path.frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var path: some View {
+        LedgerAccountPath(path: posting.account)
+            .font(.caption.weight(focused ? .semibold : .regular))
+            .foregroundStyle(focused ? LedgerStyle.accent : LedgerStyle.muted)
+    }
+
+    private func amount(_ units: LedgerAmount) -> some View {
+        LedgerAmountText(amount: units, signed: true, tint: focused ? LedgerStyle.accent : LedgerStyle.ink, quiet: true, column: true)
     }
 }
 
