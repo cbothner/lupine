@@ -58,6 +58,7 @@ struct LedgerMarketComparison: Sendable {
 
 struct LedgerReport: Sendable {
     var sections: [LedgerCategory: LedgerAccountRow] = [:]
+    var chartCadence = LedgerChartCadence.daily
     var points: [LedgerChartPoint] = []
     var journal: [LedgerJournalDay] = []
     var preferredCurrency = "CAD"
@@ -124,14 +125,13 @@ enum LedgerReports {
     private typealias Inventory = [Holding: Decimal]
 
     static func make(document: LedgerDocument, period: LedgerPeriod, mode: LedgerValueMode, filter: String?,
-                     gainBasis: LedgerGainBasis = .lots, acbRoots: Set<String> = []) -> LedgerReport {
+                     gainBasis: LedgerGainBasis = .lots, acbRoots: Set<String> = [], chartCadence: LedgerChartCadence? = nil) -> LedgerReport {
         var prices = LedgerPriceBook(prices: mode == .cost ? [] : document.prices, operating: document.operatingCurrencies)
-        var report = LedgerReport(preferredCurrency: mode.currency ?? document.operatingCurrencies.first ?? "CAD",
+        let cadence = chartCadence ?? .inferred(for: period)
+        var report = LedgerReport(chartCadence: cadence, preferredCurrency: mode.currency ?? document.operatingCurrencies.first ?? "CAD",
                                   format: document.presentation.format)
-        let start = min(period.end, period.start ?? document.transactions.first?.date ?? period.end)
-        let days = max(1, (LedgerDates.calendar.dateComponents([.day], from: start, to: period.end).day ?? 0) + 1)
-        let step = max(1, (days + 7) / 8)
-        let ends = stride(from: step, to: days, by: step).map { LedgerDates.adding($0 - 1, to: start) } + [period.end]
+        let start = period.start ?? document.transactions.first?.date ?? period.end
+        let ends = cadence.bucketEnds(from: start, through: period.end)
         report.points = ends.map { LedgerChartPoint(date: $0) }
 
         var accounts: [String: LedgerTotals] = [:]
@@ -141,6 +141,7 @@ enum LedgerReports {
         let categories = document.accounts.keys.reduce(into: [String: LedgerCategory]()) { $0[$1] = document.category(of: $1) }
         var index = 0
         for (bucket, end) in ends.enumerated() {
+            if Task.isCancelled { return report }
             while index < document.transactions.count, document.transactions[index].date <= end {
                 if index % 256 == 0 && Task.isCancelled { return report }
                 let tx = document.transactions[index]

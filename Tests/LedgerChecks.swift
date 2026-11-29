@@ -6,6 +6,8 @@ struct LedgerChecks {
         try parsing()
         try filesAndReports()
         try additionalFeatures()
+        try chartBuckets()
+        try transactionEntry()
         let today = LedgerDates.parse("2025-11-28")!
         let demo = SampleLedger.load(SampleLedger.text(today: today))
         try check(demo.notices.isEmpty && demo.transactions.count == 201, "sample ledger books without notices")
@@ -309,6 +311,115 @@ struct LedgerChecks {
         legs[2].quantity = "4"
         legs[2].annotation = "@ 1.25 CAD"
         try check(LedgerDraft.status(legs, decimalSeparator: ",") == .balanced, "posting @ price balances by weight")
+    }
+
+    static func chartBuckets() throws {
+        let document = SampleLedger.load(Data("""
+            2023-12-15 * "Prior income"
+              Assets:Cash  100 CAD
+              Income:Work  -100 CAD
+            2024-01-31 * "Income"
+              Assets:Cash  20 CAD
+              Income:Work  -20 CAD
+            2024-02-01 * "Expense"
+              Assets:Cash  -10 CAD
+              Expenses:Food  10 CAD
+            2024-02-29 * "Leap day expense"
+              Assets:Cash  -5 CAD
+              Expenses:Food  5 CAD
+            2024-04-15 * "On the range end"
+              Assets:Cash  30 CAD
+              Income:Work  -30 CAD
+            2024-04-16 * "Past the range end"
+              Assets:Cash  -40 CAD
+              Expenses:Food  40 CAD
+            """.utf8))
+        try check(document.notices.isEmpty, "chart fixture books without notices")
+        let today = LedgerDates.parse("2024-04-15")!
+        let custom = LedgerPeriod(start: LedgerDates.parse("2024-02-15"), end: today)
+        func report(_ range: LedgerRange, today date: Date, custom period: LedgerPeriod? = nil) -> LedgerReport {
+            let period = range.period(today: date, custom: period ?? custom)
+            return LedgerReports.make(document: document, period: period, mode: .cad, filter: nil,
+                                      chartCadence: range.chartCadence(for: period))
+        }
+        func dates(_ report: LedgerReport) -> [String] { report.points.map { LedgerDates.iso($0.date) } }
+
+        let feb = report(.month, today: LedgerDates.parse("2024-02-15")!)
+        try check(feb.chartCadence == .daily && feb.points.count == 29 && dates(feb).first == "2024-02-01" &&
+                  dates(feb).last == "2024-02-29", "the month chart has one bucket per calendar day, including leap day")
+        try check(feb.points.first?.expenses.values["CAD"] == 10 && feb.points[1].expenses.values.isEmpty &&
+                  feb.points[1].netWorth.values["CAD"] == 110 && feb.netWorth.values["CAD"] == 105,
+                  "daily buckets keep quiet dates, carry earlier balances, and include the last day")
+        try check(report(.lastMonth, today: today).points.count == 31, "last month also uses daily buckets")
+        let quarter = report(.quarter, today: today)
+        try check(quarter.chartCadence == .daily && quarter.points.count == 92 && dates(quarter).first == "2024-01-15" &&
+                  dates(quarter).last == "2024-04-15", "three-month charts include each calendar day through today")
+
+        let year = report(.year, today: today)
+        try check(year.chartCadence == .monthly && dates(year) == ["2024-01-31", "2024-02-29", "2024-03-31", "2024-04-15"],
+                  "year-to-date uses calendar months, including empty months and the partial current month")
+        try check(year.points[0].income.values["CAD"] == -20 && year.points[1].expenses.values["CAD"] == 15 &&
+                  year.points[2].netWorth.values["CAD"] == 105 && year.points[3].income.values["CAD"] == -30 &&
+                  year.netIncome.values["CAD"] == 35 && year.netWorth.values["CAD"] == 135,
+                  "monthly flow uses the selected period while wealth includes earlier balances")
+        try check(report(.year, today: LedgerDates.parse("2024-02-15")!).points.count == 2,
+                  "This year stays monthly even early in the year")
+        try check(dates(report(.all, today: today)) == ["2023-12-31"] + dates(year), "all time uses calendar months from the first transaction")
+        let short = report(.custom, today: today)
+        try check(short.chartCadence == .daily && dates(short).first == "2024-02-15", "short custom ranges use days")
+        let long = report(.custom, today: today, custom: .init(start: LedgerDates.parse("2023-12-20"), end: today))
+        try check(long.chartCadence == .monthly && dates(long) == ["2023-12-31"] + dates(year) &&
+                  long.points.first?.income.values.isEmpty == true, "long custom ranges use months but exclude flow before the selected start")
+    }
+
+    static func transactionEntry() throws {
+        let document = SampleLedger.load(Data("""
+            option "operating_currency" "CAD"
+            2024-01-01 open Assets:Cash USD
+            2024-01-01 open Expenses:Food:CoffeeShop
+            2024-01-01 open Expenses:Office:CoffeeSupplies
+            2024-01-01 open Expenses:Misc
+            2024-01-01 open Expenses:Other
+            2024-01-01 open Expenses:Past
+            2024-01-03 close Expenses:Past
+            2024-01-04 open Expenses:Future
+            2024-01-01 * "CAFÉ RÍO" ""
+              Expenses:Food:CoffeeShop  5 USD
+              Assets:Cash  -5 USD
+            2024-01-02 * "Café Río" "Coffee"
+              Expenses:Food:CoffeeShop  6 USD
+              Assets:Cash  -6 USD
+            2024-01-03 * "Café Río Supplies" ""
+              Expenses:Office:CoffeeSupplies  7 USD
+              Assets:Cash  -7 USD
+            2024-01-03 * "Narration is not a payee"
+              Expenses:Office:CoffeeSupplies  1 USD
+              Assets:Cash  -1 USD
+            """.utf8))
+        try check(document.notices.isEmpty, "entry search fixture books without notices")
+        let day = LedgerDates.parse("2024-01-03")!
+        let search = LedgerEntrySuggestions(document: document)
+        try check(search.payeeMatches("") == ["Café Río Supplies", "Café Río"], "recent distinct payees use their latest spelling")
+        try check(search.payeeMatches("  CAFE  rio ") == ["Café Río", "Café Río Supplies"], "exact payee before prefix; ignores case, accents and spacing")
+        try check(search.payeeMatches("rio supp") == ["Café Río Supplies"] && search.payeeMatches("narration").isEmpty,
+                  "payee search matches multiple words and ignores narration")
+        try check(search.accountMatches("", on: day).count == LedgerEntrySuggestions.visibleLimit &&
+                  search.accountMatches("", on: day).first == "Expenses:Office:CoffeeSupplies", "account suggestions are capped and prioritize recent postings")
+        try check(search.accountMatches("coffee shop", on: day) == ["Expenses:Food:CoffeeShop"] &&
+                  search.accountMatches("food coff", on: day) == ["Expenses:Food:CoffeeShop"] &&
+                  search.accountMatches("expenses:office", on: day) == ["Expenses:Office:CoffeeSupplies"],
+                  "account search matches leaf, path and breadcrumb terms")
+        try check(search.accountMatches("past", on: day).isEmpty && search.accountMatches("future", on: day).isEmpty &&
+                  search.accountMatches("future", on: LedgerDates.parse("2024-01-04")!) == ["Expenses:Future"],
+                  "account search respects open and close dates")
+        let general = LedgerDraft.initialPostings(in: document, context: nil, date: day)
+        try check(general.count == 2 && general.allSatisfy { $0.account == nil && $0.currency == "CAD" },
+                  "general entry never guesses accounts, even with recent expense and cash history")
+        let fromAccount = LedgerDraft.initialPostings(in: document, context: "Assets:Cash", date: day)
+        try check(fromAccount.first?.account == "Assets:Cash" && fromAccount.first?.currency == "USD" && fromAccount.last?.account == nil,
+                  "entry from a specific open account keeps only that account")
+        try check(LedgerDraft.initialPostings(in: document, context: "Expenses:Past", date: day).allSatisfy { $0.account == nil },
+                  "a closed contextual account isn't preselected")
     }
 
     static func require<T>(_ value: T?, _ message: String) throws -> T {

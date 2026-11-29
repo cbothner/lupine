@@ -1,17 +1,19 @@
 import SwiftUI
 
 struct TransactionForm: View {
-    private enum Field: Hashable { case amount(UUID), annotation(UUID), payee, memo }
+    private enum Field: Hashable { case payee, memo, account(UUID), amount(UUID), annotation(UUID) }
 
     let document: LedgerDocument
     let sample: Bool
     let save: (LedgerFiles.Change) async throws -> Void
     private let currencies: [String]
     private let defaultCurrency: String
+    private let suggestions: LedgerEntrySuggestions
 
     @State private var date = LedgerDates.calendar.startOfDay(for: .now)
     @State private var postings: [LedgerDraftPosting]
     @State private var expandedAnnotations: Set<UUID> = []
+    @State private var accountQueries: [UUID: String] = [:]
     @State private var payee = ""
     @State private var memo = ""
     @State private var file: String
@@ -24,67 +26,49 @@ struct TransactionForm: View {
         self.document = document
         self.sample = sample
         self.save = save
-        let today = LedgerDates.calendar.startOfDay(for: .now)
-        let selected = account.flatMap { document.accounts[$0] }.flatMap { Self.isOpen($0, on: today) ? $0 : nil }
-        let currency = selected?.currencies.first ?? document.operatingCurrencies.first ?? "CAD"
+        let initial = LedgerDraft.initialPostings(in: document, context: account, date: .now)
+        let currency = initial[0].currency
         defaultCurrency = currency
+        _postings = State(initialValue: initial)
         _file = State(initialValue: document.root)
+        suggestions = LedgerEntrySuggestions(document: document)
         var codes = Set(document.operatingCurrencies + ["CAD", "USD", currency])
         for account in document.accounts.values { codes.formUnion(account.currencies) }
         for tx in document.transactions {
             for post in tx.postings { if let code = post.units?.currency { codes.insert(code) } }
         }
         currencies = [currency] + codes.subtracting([currency]).sorted()
-        let compatible = Set(document.accounts.values.filter { Self.isOpen($0, on: today) && Self.accepts($0, currency) }.map(\.name))
-        let expense = document.transactions.reversed().lazy.flatMap(\.postings).first { post in
-            post.units?.currency == currency && post.account.hasPrefix(document.root(for: .expenses) + ":") && compatible.contains(post.account)
-        }?.account
-        let cash = compatible.filter { name in
-            name.hasPrefix(document.root(for: .assets) + ":") && name != selected?.name
-        }.sorted()
-        let bank = cash.first { name in
-            let lower = name.lowercased()
-            return ["checking", "chequing", "cash"].contains { lower.contains($0) }
-        }
-        let first = selected?.name ?? expense
-        let negative = selected.map { document.category(of: $0.name)?.displaySign == -1 } ?? false
-        _postings = State(initialValue: [.init(account: first, currency: currency, negative: negative),
-                                        .init(account: bank, currency: currency, negative: !negative)])
     }
 
     private var decimalSeparator: String { Locale.current.decimalSeparator ?? "." }
 
-    private var accounts: [LedgerAccount] {
+    private func openAccount(_ name: String?) -> LedgerAccount? {
         let day = LedgerDates.calendar.startOfDay(for: date)
-        return document.accounts.values.filter { Self.isOpen($0, on: day) }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return name.flatMap { document.accounts[$0] }.flatMap { $0.isOpen(on: day) ? $0 : nil }
     }
 
     private var accountsValid: Bool {
-        let day = LedgerDates.calendar.startOfDay(for: date)
-        return postings.allSatisfy { posting in
-            guard let name = posting.account, let account = document.accounts[name] else { return false }
-            return Self.isOpen(account, on: day) && Self.accepts(account, posting.currency)
-        }
+        postings.allSatisfy { openAccount($0.account)?.accepts($0.currency) == true }
     }
 
     var body: some View {
         let status = LedgerDraft.status(postings, decimalSeparator: decimalSeparator)
+        let fill = accountsValid ? LedgerDraft.fill(postings, decimalSeparator: decimalSeparator) : nil
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 13) {
                         header
                         VStack(spacing: 0) {
-                            ForEach($postings) { $posting in
+                            ForEach(postings) { posting in
                                 if posting.id != postings.first?.id { LedgerRule().padding(.horizontal, 12) }
-                                postingRow($posting).id(posting.id)
+                                postingRow(postingBinding(for: posting), remainder: fill?.id == posting.id ? fill?.amount : nil)
                             }
                             LedgerRule().padding(.horizontal, 12)
                             Button {
                                 let added = LedgerDraftPosting(currency: postings.last?.currency ?? defaultCurrency)
                                 postings.append(added)
-                                focus = nil
+                                focus = .account(added.id)
                             } label: {
                                 Label("Add posting", systemImage: "plus.circle")
                                     .font(.subheadline.weight(.semibold)).foregroundStyle(LedgerStyle.accent)
@@ -102,11 +86,23 @@ struct TransactionForm: View {
                     }
                     .padding(LedgerStyle.margin).frame(maxWidth: 620).frame(maxWidth: .infinity)
                 }
-                .onChange(of: postings.count) { old, new in
-                    if new > old, let id = postings.last?.id { withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(id, anchor: .bottom) } }
+                .onChange(of: focus) { _, field in
+                    if let field, field != .payee {
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(field, anchor: .top) }
+                    }
                 }
+                #if os(iOS)
+                .safeAreaInset(edge: .bottom, spacing: 0) { keyboardBar }
+                .task {
+                    // The sheet's text fields can't become first responder during presentation.
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if !Task.isCancelled, focus == nil { focus = .payee }
+                }
+                #else
+                .defaultFocus($focus, .payee)
+                #endif
             }
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.never)
             .foregroundStyle(LedgerStyle.ink)
             .background(LedgerStyle.background.ignoresSafeArea())
             .ledgerNavigationTitle("New Transaction")
@@ -116,9 +112,6 @@ struct TransactionForm: View {
                     if saving { ProgressView() }
                     else { Button("Save", action: submit).fontWeight(.semibold).disabled(!status.canSave || !accountsValid) }
                 }
-                #if os(iOS)
-                ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { focus = nil } }
-                #endif
             }
             .disabled(saving)
         }
@@ -132,57 +125,83 @@ struct TransactionForm: View {
                 .padding(.horizontal, 12).frame(minHeight: 43)
             LedgerRule().padding(.horizontal, 12)
             TextField("Payee", text: $payee).focused($focus, equals: .payee)
+                .autocorrectionDisabled()
                 .submitLabel(.next).onSubmit { focus = .memo }
-                .padding(.horizontal, 12).frame(minHeight: 42)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+            if focus == .payee {
+                let matches = suggestions.payeeMatches(payee).filter { $0 != payee }
+                suggestionList(matches, title: hasQuery(payee) ? "Matching payees" : "Recent payees") { name in
+                    payee = name
+                    focus = .memo
+                }
+                .padding(.horizontal, 12)
+            }
             LedgerRule().padding(.horizontal, 12)
             TextField("Memo", text: $memo).focused($focus, equals: .memo)
-                .submitLabel(.done).onSubmit { focus = nil }
-                .padding(.horizontal, 12).frame(minHeight: 42)
+                .submitLabel(.next).onSubmit { focusPosting(at: postings.startIndex) }
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .id(Field.memo)
         }
         .font(.subheadline).ledgerPanel()
     }
 
-    private func postingRow(_ posting: Binding<LedgerDraftPosting>) -> some View {
+    private func postingRow(_ posting: Binding<LedgerDraftPosting>, remainder: Decimal?) -> some View {
         let id = posting.wrappedValue.id
         let account = posting.wrappedValue.account
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                NavigationLink {
-                    AccountPicker(accounts: accounts, choice: Binding(get: { posting.wrappedValue.account }, set: { name in
-                        posting.account.wrappedValue = name
-                        if let name, let eligible = document.accounts[name]?.currencies, !eligible.isEmpty,
-                           !eligible.contains(posting.currency.wrappedValue) {
-                            posting.currency.wrappedValue = eligible.first!
-                        }
-                    }))
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(verbatim: account ?? "Choose account")
-                            .font(.footnote.weight(.medium)).foregroundStyle(account == nil ? LedgerStyle.accent : LedgerStyle.ink)
-                            .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(LedgerStyle.faint)
-                        Spacer(minLength: 0)
+                Image(systemName: openAccount(account) == nil ? "magnifyingglass" : "checkmark.circle")
+                    .font(.footnote).foregroundStyle(LedgerStyle.accent).accessibilityHidden(true)
+                TextField("Search accounts", text: accountInput(posting))
+                    .font(.subheadline).ledgerCodeInput()
+                    .focused($focus, equals: .account(id))
+                    .submitLabel(.next).onSubmit { submitAccount(id) }
+                    .accessibilityLabel("Posting account")
+                if focus == .account(id), account != nil || !(accountQueries[id] ?? "").isEmpty {
+                    Button {
+                        accountQueries[id] = nil
+                        posting.account.wrappedValue = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").font(.footnote).foregroundStyle(LedgerStyle.muted)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
-                    .frame(minHeight: 35).contentShape(Rectangle())
+                    .buttonStyle(LedgerPress()).accessibilityLabel("Clear account search")
                 }
-                .buttonStyle(LedgerPress())
                 Menu {
                     if expandedAnnotations.contains(id) {
                         Button("Remove Price or Cost", role: .destructive) {
+                            if focus == .annotation(id) { focus = .amount(id) }
                             expandedAnnotations.remove(id)
                             posting.annotation.wrappedValue = ""
                         }
                     } else {
-                        Button("Add Price or Cost…") { expandedAnnotations.insert(id) }
+                        Button("Add Price or Cost…") {
+                            expandedAnnotations.insert(id)
+                            focus = .annotation(id)
+                        }
                     }
                     if postings.count > 2 {
-                        Button("Remove Posting", role: .destructive) { postings.removeAll { $0.id == id }; expandedAnnotations.remove(id) }
+                        Button("Remove Posting", role: .destructive) { removePosting(id) }
                     }
                 } label: {
                     Image(systemName: "ellipsis").font(.footnote.weight(.semibold)).foregroundStyle(LedgerStyle.muted)
-                        .frame(width: 33, height: 35).contentShape(Rectangle())
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Posting options")
+            }
+            .frame(minHeight: 44)
+            .id(Field.account(id))
+            if focus == .account(id), openAccount(account) == nil {
+                let query = accountQueries[id] ?? account ?? ""
+                let matches = suggestions.accountMatches(query, on: date)
+                if matches.isEmpty {
+                    Text(hasQuery(query) ? "No matching accounts for this date" : "No open accounts for this date")
+                        .font(.footnote).foregroundStyle(LedgerStyle.muted)
+                        .padding(.vertical, 8)
+                } else {
+                    suggestionList(matches, title: hasQuery(query) ? "Matching accounts" : "Suggested accounts",
+                                   firstOnReturn: hasQuery(query)) { selectAccount($0, for: id) }
+                }
             }
             HStack(spacing: 6) {
                 Button {
@@ -202,6 +221,7 @@ struct TransactionForm: View {
                 TextField("0.00", text: posting.quantity)
                     .font(.subheadline.monospacedDigit()).focused($focus, equals: .amount(id))
                     .ledgerDecimalInput().accessibilityLabel("Posting amount")
+                    .submitLabel(amountContinues(id) ? .next : .done).onSubmit { advanceAfterAmount(id) }
                     .onChange(of: posting.quantity.wrappedValue) { _, new in
                         if let sign = new.first, ["-", "−", "+"].contains(sign) {
                             posting.negative.wrappedValue = sign != "+"
@@ -212,14 +232,162 @@ struct TransactionForm: View {
             }
             .padding(.horizontal, 4)
             .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 9))
+            .id(Field.amount(id))
+            if let remainder { fillButton(remainder, for: posting) }
             if expandedAnnotations.contains(id) {
                 TextField("@ price or {cost}", text: posting.annotation)
                     .font(.footnote.monospaced()).focused($focus, equals: .annotation(id))
                     .ledgerCodeInput().accessibilityLabel("Beancount price or lot cost")
-                    .frame(minHeight: 33)
+                    .submitLabel(postings.last?.id == id ? .done : .next).onSubmit { advancePastPosting(id) }
+                    .frame(minHeight: 44)
+                    .id(Field.annotation(id))
             }
         }
         .padding(.horizontal, 12).padding(.bottom, 9).padding(.top, 2)
+    }
+
+    private func postingBinding(for posting: LedgerDraftPosting) -> Binding<LedgerDraftPosting> {
+        // Keep live text-field bindings keyed by posting identity as the array changes.
+        Binding {
+            postings.first(where: { $0.id == posting.id }) ?? posting
+        } set: { value in
+            if let index = postings.firstIndex(where: { $0.id == posting.id }) { postings[index] = value }
+        }
+    }
+
+    private func accountInput(_ posting: Binding<LedgerDraftPosting>) -> Binding<String> {
+        let id = posting.wrappedValue.id
+        return Binding {
+            accountQueries[id] ?? posting.account.wrappedValue ?? ""
+        } set: { text in
+            guard text != posting.account.wrappedValue else { return }
+            accountQueries[id] = text
+            // A query isn't a valid selection, even if focus moves elsewhere.
+            if posting.account.wrappedValue != nil { posting.account.wrappedValue = nil }
+        }
+    }
+
+    private func submitAccount(_ id: UUID) {
+        guard let posting = postings.first(where: { $0.id == id }) else { return }
+        if openAccount(posting.account) != nil {
+            focus = .amount(id)
+        } else if let query = accountQueries[id], hasQuery(query),
+                  let match = suggestions.accountMatches(query, on: date).first {
+            selectAccount(match, for: id)
+        }
+    }
+
+    private func selectAccount(_ name: String, for id: UUID) {
+        guard let index = postings.firstIndex(where: { $0.id == id }), let account = openAccount(name) else { return }
+        postings[index].account = name
+        if !account.accepts(postings[index].currency), let currency = account.currencies.first {
+            postings[index].currency = currency
+        }
+        accountQueries[id] = nil
+        focus = .amount(id)
+    }
+
+    private func focusPosting(at index: Int) {
+        guard postings.indices.contains(index) else { focus = nil; return }
+        let posting = postings[index]
+        focus = openAccount(posting.account) == nil ? .account(posting.id) : .amount(posting.id)
+    }
+
+    private func amountContinues(_ id: UUID) -> Bool {
+        expandedAnnotations.contains(id) || postings.last?.id != id
+    }
+
+    private func advanceAfterAmount(_ id: UUID) {
+        if expandedAnnotations.contains(id) { focus = .annotation(id) }
+        else { advancePastPosting(id) }
+    }
+
+    private func advancePastPosting(_ id: UUID) {
+        guard let index = postings.firstIndex(where: { $0.id == id }) else { return }
+        focusPosting(at: index + 1)
+    }
+
+    private func removePosting(_ id: UUID) {
+        if focus == .account(id) || focus == .amount(id) || focus == .annotation(id) { focus = nil }
+        postings.removeAll { $0.id == id }
+        accountQueries[id] = nil
+        expandedAnnotations.remove(id)
+    }
+
+    private func hasQuery(_ text: String) -> Bool {
+        text.contains { !$0.isWhitespace }
+    }
+
+    @ViewBuilder private func suggestionList(_ names: [String], title: String, firstOnReturn: Bool = false,
+                                             choose: @escaping (String) -> Void) -> some View {
+        if !names.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).font(.caption.weight(.medium)).foregroundStyle(LedgerStyle.muted)
+                    .padding(.top, 8).padding(.bottom, 2).padding(.horizontal, 10)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(names, id: \.self) { name in
+                    Button { choose(name) } label: {
+                        HStack(spacing: 8) {
+                            LedgerAccountPath(path: name).font(.footnote.weight(.medium)).multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                            if firstOnReturn && name == names.first {
+                                Image(systemName: "return").font(.caption).foregroundStyle(LedgerStyle.muted)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(LedgerPress())
+                }
+            }
+            .foregroundStyle(LedgerStyle.accent)
+            .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 9))
+            .padding(.bottom, 5)
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder private var keyboardBar: some View {
+        if let focus {
+            HStack {
+                Button {
+                    self.focus = nil
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Hide keyboard")
+                Spacer()
+                if case .amount(let id) = focus {
+                    Button(amountContinues(id) ? "Next" : "Done") { advanceAfterAmount(id) }
+                        .fontWeight(.semibold).padding(.horizontal, 12).frame(minHeight: 44)
+                }
+            }
+            .font(.subheadline).foregroundStyle(LedgerStyle.accent)
+            .buttonStyle(LedgerPress())
+            .padding(.horizontal, LedgerStyle.margin)
+            .background(.bar)
+            .overlay(alignment: .top) { LedgerRule() }
+        }
+    }
+    #endif
+
+    private func fillButton(_ remainder: Decimal, for posting: Binding<LedgerDraftPosting>) -> some View {
+        Button {
+            posting.negative.wrappedValue = remainder < 0
+            posting.quantity.wrappedValue = abs(remainder).description.replacingOccurrences(of: ".", with: decimalSeparator)
+            advancePastPosting(posting.wrappedValue.id)
+        } label: {
+            HStack {
+                Label("Fill remainder", systemImage: "equal.circle").font(.footnote.weight(.semibold))
+                Spacer()
+                LedgerAmountText(amount: .init(number: remainder, currency: posting.currency.wrappedValue), signed: true, tint: LedgerStyle.accent)
+            }
+            .foregroundStyle(LedgerStyle.accent).padding(.horizontal, 10).frame(minHeight: 44)
+            .background(LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(LedgerPress())
     }
 
     private func currencyPicker(_ selection: Binding<String>, for account: String?) -> some View {
@@ -243,24 +411,7 @@ struct TransactionForm: View {
     @ViewBuilder private func balanceStrip(_ status: LedgerDraft.Status) -> some View {
         switch status {
         case .incomplete:
-            if let fill = LedgerDraft.fill(postings, decimalSeparator: decimalSeparator), let row = postings.first(where: { $0.id == fill.id }) {
-                Button {
-                    guard let index = postings.firstIndex(where: { $0.id == fill.id }) else { return }
-                    postings[index].negative = fill.amount < 0
-                    postings[index].quantity = abs(fill.amount).description.replacingOccurrences(of: ".", with: decimalSeparator)
-                    focus = nil
-                } label: {
-                    HStack {
-                        Label("Fill remainder", systemImage: "equal.circle").font(.footnote.weight(.semibold))
-                        Spacer()
-                        LedgerAmountText(amount: .init(number: fill.amount, currency: row.currency), signed: true, tint: LedgerStyle.accent)
-                    }
-                    .foregroundStyle(LedgerStyle.accent).padding(.horizontal, 10).frame(minHeight: 40)
-                    .background(LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 9))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(LedgerPress())
-            }
+            EmptyView()
         case .invalid:
             statusLabel("Check posting amount or annotation", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
         case .balanced, .needsBooking:
@@ -300,14 +451,6 @@ struct TransactionForm: View {
         .padding(.leading, 2)
     }
 
-    private static func accepts(_ account: LedgerAccount, _ currency: String) -> Bool {
-        account.currencies.isEmpty || account.currencies.contains(currency)
-    }
-
-    private static func isOpen(_ account: LedgerAccount, on day: Date) -> Bool {
-        (account.opened ?? .distantPast) <= day && day < (account.closed ?? .distantFuture)
-    }
-
     private func submit() {
         guard accountsValid, LedgerDraft.status(postings, decimalSeparator: decimalSeparator).canSave else { return }
         let lines = postings.compactMap { $0.line(decimalSeparator: decimalSeparator) }
@@ -324,36 +467,6 @@ struct TransactionForm: View {
             do { try await save(.append(path: file, text: text)); dismiss() }
             catch { self.error = error.localizedDescription }
         }
-    }
-}
-
-private struct AccountPicker: View {
-    let accounts: [LedgerAccount]
-    @Binding var choice: String?
-    @State private var search = ""
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        let filtered = accounts.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || LedgerAccountNames.breadcrumb($0.name).localizedCaseInsensitiveContains(search) }
-        List(filtered, id: \.name) { account in
-            Button {
-                choice = account.name
-                dismiss()
-            } label: {
-                HStack {
-                    Text(verbatim: account.name).font(.footnote).foregroundStyle(LedgerStyle.ink)
-                    Spacer()
-                    if account.name == choice { Image(systemName: "checkmark").foregroundStyle(LedgerStyle.accent) }
-                }.contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .listRowBackground(LedgerStyle.surface)
-        }
-        .scrollContentBackground(.hidden)
-        .background(LedgerStyle.background)
-        .overlay { if filtered.isEmpty { ContentUnavailableView("No accounts", systemImage: "magnifyingglass") } }
-        .searchable(text: $search, prompt: "Find an account")
-        .ledgerNavigationTitle("Account")
     }
 }
 

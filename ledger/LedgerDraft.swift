@@ -23,6 +23,15 @@ struct LedgerDraftPosting: Identifiable {
 }
 
 enum LedgerDraft {
+    static func initialPostings(in document: LedgerDocument, context: String?, date: Date) -> [LedgerDraftPosting] {
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        let selected = context.flatMap { document.accounts[$0] }.flatMap { $0.isOpen(on: day) ? $0 : nil }
+        let currency = selected?.currencies.first ?? document.operatingCurrencies.first ?? "CAD"
+        let negative = selected.flatMap { document.category(of: $0.name)?.displaySign } == -1
+        return [.init(account: selected?.name, currency: currency, negative: negative),
+                .init(currency: currency, negative: !negative)]
+    }
+
     enum Status: Equatable {
         case incomplete
         case invalid

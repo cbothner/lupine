@@ -79,6 +79,7 @@ struct ContentView: View {
 private struct ReportScope: Hashable, Sendable {
     var source: Int
     var period: LedgerPeriod
+    var chartCadence: LedgerChartCadence
     var mode: LedgerValueMode
     var basis: LedgerGainBasis
     var acbRoots: Set<String>
@@ -115,7 +116,7 @@ private typealias ReportSnapshot = (request: ReportRequest, report: LedgerReport
             guard !Task.isCancelled else { return nil }
             let scope = request.scope
             return LedgerReports.make(document: document, period: scope.period, mode: scope.mode, filter: request.account,
-                                      gainBasis: scope.basis, acbRoots: scope.acbRoots)
+                                      gainBasis: scope.basis, acbRoots: scope.acbRoots, chartCadence: scope.chartCadence)
         }
         self.job = job
         let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
@@ -153,14 +154,13 @@ private struct LedgerTab: View {
 
     @State private var path: [AccountRoute] = []
     @State private var snapshot: ReportSnapshot?
-    @State private var range = LedgerRange.month
+    @State private var range = LedgerRange.year
     @State private var custom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
-    @State private var mode = LedgerValueMode.cost
+    @State private var mode = LedgerValueMode.cad
     @State private var gainBasis = LedgerGainBasis.lots
     @State private var chartCurrency: String?
     @State private var disclosure: [String: Bool] = [:]
     @State private var sheet: Sheet?
-    @State private var initialized = false
     @State private var journalAnchor: Date?
 
     private var period: LedgerPeriod {
@@ -170,8 +170,9 @@ private struct LedgerTab: View {
 
     private var request: ReportRequest {
         let basis: LedgerGainBasis = mode == .market ? gainBasis : .lots
-        return .init(scope: .init(source: store.sourceID, period: period, mode: mode, basis: basis,
-                                  acbRoots: basis == .acb ? acbRoots : []), revision: store.revision)
+        let period = period
+        return .init(scope: .init(source: store.sourceID, period: period, chartCadence: range.chartCadence(for: period),
+                                  mode: mode, basis: basis, acbRoots: basis == .acb ? acbRoots : []), revision: store.revision)
     }
 
     private var presented: ReportSnapshot? {
@@ -207,13 +208,6 @@ private struct LedgerTab: View {
                 }
         }
         .sheet(item: $sheet, content: sheetView)
-        .onChange(of: store.revision, initial: true) { _, _ in
-            guard let document = store.document, !initialized else { return }
-            if store.folder != nil, !document.transactions.isEmpty, !document.transactions.contains(where: { period.includes($0.date) }) {
-                range = .all
-            }
-            initialized = true
-        }
         .task(id: isActive && path.isEmpty ? request : nil) {
             let request = request
             guard isActive, path.isEmpty, snapshot?.request != request, let document = store.document,

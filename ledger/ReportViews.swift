@@ -32,9 +32,8 @@ struct StatementSummary: View {
                     if codes.count > 1 { currencyPicker(codes, currency: currency) }
                 }
             }
-            StatementPlot(points: report.points, balance: balance, currency: currency)
+            StatementPlot(points: report.points, cadence: report.chartCadence, balance: balance, currency: currency)
                 .padding(.top, 4)
-                .accessibilityLabel(balance ? "Net worth over time" : "Income and expenses by period")
             if !balance {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 16) { incomeKey.fixedSize(); expenseKey.fixedSize() }
@@ -136,6 +135,7 @@ private struct StatementPlot: View {
     }
 
     var points: [LedgerChartPoint]
+    var cadence: LedgerChartCadence
     var balance: Bool
     var currency: String
     @ScaledMetric(relativeTo: .caption2) private var height = 96.0
@@ -159,38 +159,40 @@ private struct StatementPlot: View {
         let last = max(0, samples.count - 1)
         let labelIndices = typeSize.isAccessibilitySize ? [0, last] : [0, last / 2, last]
         let xLabels = Array(Set(labelIndices)).sorted().map(Double.init)
+        let unit = cadence == .daily ? "Day" : "Month"
+        // Keep bars inside their own slot at any density, without oversized bars in sparse views.
+        let halfWidth = min(0.36, 0.035 * Double(samples.count))
+        let crossesYears = if let first = points.first?.date, let last = points.last?.date {
+            !LedgerDates.calendar.isDate(first, equalTo: last, toGranularity: .year)
+        } else { false }
         Chart(samples) { point in
+            let x = Double(point.id)
+            let date = point.date.formatted(cadence == .daily ? .dateTime.month(.wide).day().year() : .dateTime.month(.wide).year())
             if balance {
-                AreaMark(x: .value("Period", Double(point.id)), yStart: .value("Lower bound", bounds.lowerBound), yEnd: .value("Net worth", point.worth))
+                AreaMark(x: .value(unit, x), yStart: .value("Lower bound", bounds.lowerBound), yEnd: .value("Net worth", point.worth))
                     .foregroundStyle(LedgerStyle.plotIncome.opacity(0.12))
                     .accessibilityHidden(true)
-                LineMark(x: .value("Period", Double(point.id)), y: .value("Net worth", point.worth))
+                LineMark(x: .value(unit, x), y: .value("Net worth", point.worth))
                     .foregroundStyle(LedgerStyle.plotIncome).lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                    .accessibilityLabel(point.date.ledgerDayLabel)
+                    .accessibilityLabel(date)
                 if point.id == last {
-                    PointMark(x: .value("Period", Double(point.id)), y: .value("Net worth", point.worth))
+                    PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
                         .foregroundStyle(LedgerStyle.plotIncome).symbolSize(29)
                         .accessibilityHidden(true)
                 }
             } else {
-                BarMark(x: .value("Period", Double(point.id)), y: .value("Income", point.income), width: .fixed(7))
-                    .position(by: .value("Type", "Income"), axis: .horizontal, span: .fixed(18))
-                    .cornerRadius(1).foregroundStyle(LedgerStyle.plotIncome)
-                    .accessibilityLabel("Income, \(point.date.ledgerDayLabel)")
-                BarMark(x: .value("Period", Double(point.id)), y: .value("Expenses", point.expenses), width: .fixed(7))
-                    .position(by: .value("Type", "Expenses"), axis: .horizontal, span: .fixed(18))
-                    .cornerRadius(1).foregroundStyle(LedgerStyle.plotExpenses)
-                    .accessibilityLabel("Expenses, \(point.date.ledgerDayLabel)")
+                flowBars(point, x: x, halfWidth: halfWidth, unit: unit, date: date)
             }
         }
-        .chartXScale(domain: -0.65...(Double(last) + 0.8))
+        .accessibilityLabel(balance ? "Net worth over time" : cadence == .daily ? "Income and expenses by day" : "Income and expenses by month")
+        .chartXScale(domain: -0.5...(Double(last) + 0.5))
         .chartYScale(domain: bounds)
         .chartXAxis {
             AxisMarks(values: xLabels) { value in
                 let index = value.as(Double.self).map(Int.init)
-                AxisValueLabel(centered: false, anchor: index == last ? .trailing : index == 0 ? .leading : .center) {
+                AxisValueLabel(centered: false, anchor: last == 0 ? .center : index == last ? .trailing : index == 0 ? .leading : .center) {
                     if let i = index, samples.indices.contains(i) {
-                        Text(dateLabel(samples[i].date))
+                        Text(dateLabel(samples[i].date, crossesYears: crossesYears))
                             .font(.caption2).foregroundStyle(LedgerStyle.muted)
                     }
                 }
@@ -214,9 +216,30 @@ private struct StatementPlot: View {
         .frame(height: height)
     }
 
-    private func dateLabel(_ date: Date) -> String {
-        guard let first = points.first?.date, let last = points.last?.date else { return "" }
-        return date.formatted(last.timeIntervalSince(first) > 365 * 86_400 ? .dateTime.month(.abbreviated).year(.twoDigits) : .dateTime.month(.abbreviated).day())
+    @ChartContentBuilder
+    private func flowBars(_ point: Sample, x: Double, halfWidth: Double, unit: String, date: String) -> some ChartContent {
+        // Share one column across zero. Split it only when a refund or reversal would hide a bar.
+        let sameSide = (point.income > 0 && point.expenses > 0) || (point.income < 0 && point.expenses < 0)
+        let innerEdge = sameSide ? halfWidth * 0.1 : -halfWidth
+        flowBar("Income", amount: point.income, from: x - halfWidth, to: x - innerEdge,
+                unit: unit, date: date, color: LedgerStyle.plotIncome)
+        flowBar("Expenses", amount: point.expenses, from: x + innerEdge, to: x + halfWidth,
+                unit: unit, date: date, color: LedgerStyle.plotExpenses)
+    }
+
+    private func flowBar(_ title: String, amount: Double, from: Double, to: Double,
+                         unit: String, date: String, color: Color) -> some ChartContent {
+        RectangleMark(xStart: .value(unit, from), xEnd: .value(unit, to),
+                      yStart: .value(title, min(0, amount)), yEnd: .value(title, max(0, amount)))
+            .foregroundStyle(color)
+            .accessibilityLabel("\(title), \(date)")
+            .accessibilityValue(amount.formatted(.currency(code: currency)))
+    }
+
+    private func dateLabel(_ date: Date, crossesYears: Bool) -> String {
+        let format = Date.FormatStyle().month(.abbreviated)
+        if cadence == .daily { return date.formatted(format.day()) }
+        return date.formatted(crossesYears ? format.year(.twoDigits) : format)
     }
 
     private static func grid(for values: [Double], balance: Bool) -> [Double] {

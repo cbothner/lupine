@@ -208,6 +208,14 @@ struct LedgerAccount: Sendable {
     var closed: Date? = nil
     var currencies: [String] = []
     var booking: String? = nil
+
+    func isOpen(on day: Date) -> Bool {
+        (opened ?? .distantPast) <= day && day < (closed ?? .distantFuture)
+    }
+
+    func accepts(_ currency: String) -> Bool {
+        currencies.isEmpty || currencies.contains(currency)
+    }
 }
 
 enum LedgerCategory: String, CaseIterable, Hashable, Sendable {
@@ -325,10 +333,45 @@ struct LedgerPeriod: Hashable, Sendable {
     func includes(_ date: Date) -> Bool { date >= start ?? .distantPast && date <= end }
 }
 
+enum LedgerChartCadence: Hashable, Sendable {
+    case daily, monthly
+
+    static func inferred(for period: LedgerPeriod) -> Self {
+        guard let start = period.start,
+              let cutoff = LedgerDates.calendar.date(byAdding: .month, value: -3, to: period.end) else { return .monthly }
+        return start >= cutoff ? .daily : .monthly
+    }
+
+    func bucketEnds(from start: Date, through end: Date) -> [Date] {
+        var ends: [Date] = []
+        var day = min(start, end)
+        while true {
+            let bucketEnd: Date
+            switch self {
+            case .daily: bucketEnd = day
+            case .monthly:
+                let nextMonth = LedgerDates.calendar.dateInterval(of: .month, for: day)!.end
+                bucketEnd = min(end, LedgerDates.adding(-1, to: nextMonth))
+            }
+            ends.append(bucketEnd)
+            if bucketEnd >= end { return ends }
+            day = min(LedgerDates.adding(1, to: bucketEnd), end)
+        }
+    }
+}
+
 enum LedgerRange: String, CaseIterable, Identifiable {
     case month = "This month", lastMonth = "Last month", quarter = "Last 3 months", year = "This year", all = "All time", custom = "Custom"
 
     var id: Self { self }
+
+    func chartCadence(for period: LedgerPeriod) -> LedgerChartCadence {
+        switch self {
+        case .month, .lastMonth, .quarter: .daily
+        case .year, .all: .monthly
+        case .custom: LedgerChartCadence.inferred(for: period)
+        }
+    }
 
     func period(today: Date, custom: LedgerPeriod) -> LedgerPeriod {
         let cal = LedgerDates.calendar
