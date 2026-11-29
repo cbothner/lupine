@@ -2,7 +2,7 @@ import Foundation
 
 @main
 struct LedgerChecks {
-    static func main() throws {
+    @MainActor static func main() async throws {
         try parsing()
         try filesAndReports()
         try additionalFeatures()
@@ -10,6 +10,8 @@ struct LedgerChecks {
         let demo = SampleLedger.load(SampleLedger.text(today: today))
         try check(demo.notices.isEmpty && demo.transactions.count == 201, "sample ledger books without notices")
         print("Ledger checks passed")
+        try await LedgerStoreChecks.run()
+        LedgerPresentationChecks.run()
     }
 
     static func parsing() throws {

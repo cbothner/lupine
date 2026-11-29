@@ -24,6 +24,12 @@ struct LedgerBenchmark {
         return result
     }
 
+    // Both the pinned baseline (nonoptional) and the explicit-source store use this harness.
+    private static func opened(_ document: LedgerDocument?) -> LedgerDocument {
+        guard let document else { preconditionFailure("The synthetic ledger did not open") }
+        return document
+    }
+
     private static func check(_ document: LedgerDocument, transactions: Int = count) {
         precondition(document.transactions.count == transactions, "Unexpected transaction count")
         precondition(document.accounts.count == accountCount, "Unexpected account count")
@@ -117,10 +123,10 @@ struct LedgerBenchmark {
         let connectMS = elapsed(since: connectStart)
         precondition(store.errorMessage == nil, "Connect failed: \(store.errorMessage ?? "")")
         let firstReportStart = now()
-        let firstReport = LedgerReports.make(document: store.document, period: month, mode: .cost, filter: nil)
+        let firstReport = LedgerReports.make(document: opened(store.document), period: month, mode: .cost, filter: nil)
         let firstReportMS = elapsed(since: firstReportStart)
         let launchMS = elapsed(since: launchStart)
-        check(store.document)
+        check(opened(store.document))
         precondition(rows(firstReport) == 120)
         emit(run, "store_init_no_bookmark", initMS)
         emit(run, "store_connect_coordinated_load", connectMS)
@@ -152,21 +158,21 @@ struct LedgerBenchmark {
         await store.refresh()
         let refreshMS = elapsed(since: refreshStart)
         precondition(store.errorMessage == nil)
-        check(store.document)
+        check(opened(store.document))
         emit(run, "unchanged_store_refresh", refreshMS)
         print("run=\(run) unchanged_refresh_revision_delta=\(store.revision - revisionBefore)")
         // Baseline recomputes this report; an integrated lifecycle coordinator may skip it.
         // Deliberately unconditional: this is the core report cost, not a cache-hit claim.
         let refreshed = measure(run, "report_after_unchanged_refresh_uncached") {
-            LedgerReports.make(document: store.document, period: month, mode: .cost, filter: nil)
+            LedgerReports.make(document: opened(store.document), period: month, mode: .cost, filter: nil)
         }
         precondition(rows(refreshed) == rows(firstReport) && refreshed.netWorth == firstReport.netWorth)
 
         let entry = "\(LedgerDates.iso(end)) * \"Benchmark Payee\" \"Save\"\n  Expenses:Fees  10 CAD\n  Assets:CAD  -10 CAD"
-        let saved = try measure(run, "validated_append_coordinated_write") {
-            try LedgerFiles.save(.append(path: document.root, text: entry), in: folder, document: document)
-        }
-        check(saved, transactions: count + 1)
+        let saveStart = now()
+        try await store.save(.append(path: document.root, text: entry))
+        emit(run, "validated_append_coordinated_write", elapsed(since: saveStart))
+        check(opened(store.document), transactions: count + 1)
         let onDisk = try LedgerFiles.load(folder: folder)
         check(onDisk, transactions: count + 1)
         // Booking orders same-day entries by source line, not append order across files.

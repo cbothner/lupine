@@ -1,6 +1,5 @@
 import Foundation
 
-@main
 struct LedgerStoreChecks {
     static let bookmarkKey = "ledger.folder-bookmark"
     static let transaction = """
@@ -14,7 +13,7 @@ struct LedgerStoreChecks {
         include "entries/*.bean"
         """
 
-    @MainActor static func main() async throws {
+    @MainActor static func run() async throws {
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "LedgerStoreChecks.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

@@ -1,8 +1,7 @@
 import Foundation
 
-@main
 struct LedgerPresentationChecks {
-    static func main() {
+    static func run() {
         let day = Date(timeIntervalSince1970: 1_700_000_000)
         let older = day.addingTimeInterval(-86_400)
         let newer = day.addingTimeInterval(86_400)
