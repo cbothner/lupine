@@ -6,22 +6,29 @@ import AppKit
 #endif
 
 enum LedgerStyle {
-    static let background = adaptive(0xF8F7F1, 0x171C18)
-    static let surface = adaptive(0xFEFDF8, 0x202821)
-    static let inset = adaptive(0xEEEFE6, 0x282F27)
-    static let line = adaptive(0xDDDCD1, 0x384439)
-    static let ink = adaptive(0x192A22, 0xF2F2E7)
-    static let muted = adaptive(0x526055, 0xB4C1B4)
-    static let faint = adaptive(0x687468, 0x9FAEA0)
-    static let accent = adaptive(0x235C43, 0xA4DDB4)
-    static let mint = adaptive(0xDFEDE0, 0x254534)
-    static let clay = adaptive(0x914832, 0xF1B292)
-    static let peach = adaptive(0xF9E9DF, 0x402D24)
+    // Neutral, paper-and-graphite Fava-inspired palette with restrained semantic accents.
+    static let background = adaptive(0xFFFFFF, 0x0E1013)
+    static let surface = adaptive(0xF5F6F8, 0x16191E)
+    static let inset = adaptive(0xECEEF2, 0x1F2329)
+    static let line = adaptive(0xE1E4E9, 0x292E36)
+    static let ink = adaptive(0x14171B, 0xECEFF3)
+    static let muted = adaptive(0x5B6470, 0x8F98A3)
+    static let faint = adaptive(0x8D96A2, 0x5E6772)
 
-    static let plotIncome = adaptive(0x4D7B62, 0x8EC7A4)
-    static let plotExpenses = adaptive(0xA65C45, 0xE3A488)
-    static let margin: CGFloat = 20
-    static let readableWidth: CGFloat = 640
+    static let accent = adaptive(0x285B86, 0x7AB0DF)
+    static let accentTint = adaptive(0xEBF2F8, 0x1A2A39)
+
+    static let positive = adaptive(0x266E4C, 0x67BE8F)
+    static let mint = adaptive(0xE7F4ED, 0x172C21)
+
+    static let clay = adaptive(0xB1463A, 0xE28276)
+    static let peach = adaptive(0xFAEAE8, 0x331D1B)
+
+    static let plotIncome = adaptive(0x36805D, 0x67BA8E)
+    static let plotExpenses = adaptive(0xC25A4D, 0xDC7E72)
+
+    static let margin: CGFloat = 16
+    static let readableWidth: CGFloat = 680
 
     private static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
         #if canImport(UIKit)
@@ -44,7 +51,7 @@ extension Color {
 
 struct LedgerPress: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.62 : 1)
+        configuration.label.opacity(configuration.isPressed ? 0.58 : 1)
     }
 }
 
@@ -60,7 +67,14 @@ extension EnvironmentValues {
 }
 
 struct LedgerRule: View {
-    var body: some View { Rectangle().fill(LedgerStyle.line).frame(height: 1) }
+    @Environment(\.displayScale) private var scale
+    var opacity: Double = 1
+
+    var body: some View {
+        Rectangle()
+            .fill(LedgerStyle.line.opacity(opacity))
+            .frame(height: 1 / max(1, scale))
+    }
 }
 
 struct LedgerAmountText: View {
@@ -73,19 +87,19 @@ struct LedgerAmountText: View {
     var column = false
     var font: Font?
     @Environment(\.ledgerFormat) private var format
-    @ScaledMetric(relativeTo: .caption2) private var codeWidth = 28.0
+    @ScaledMetric(relativeTo: .caption2) private var codeWidth = 26.0
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
             if showCode {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
                     number.fixedSize()
                     code.fixedSize()
                 }
             } else {
                 number.fixedSize()
             }
-            VStack(alignment: .trailing, spacing: 2) {
+            VStack(alignment: .trailing, spacing: 1) {
                 number
                 if showCode { code }
             }
@@ -98,14 +112,15 @@ struct LedgerAmountText: View {
     private var number: some View {
         Text(format.number(amount.number, currency: amount.currency, signed: signed))
             .font(font ?? (prominent ? .subheadline.weight(.semibold) : quiet ? .caption : .footnote.weight(.medium)))
-            .monospacedDigit().foregroundStyle(tint)
+            .monospacedDigit()
+            .foregroundStyle(tint)
             .multilineTextAlignment(.trailing)
     }
 
     private var code: some View {
         Text(verbatim: amount.currency)
             .font(.system(.caption2, design: .monospaced).weight(.medium))
-            .foregroundStyle(LedgerStyle.muted)
+            .foregroundStyle(LedgerStyle.faint)
             .frame(minWidth: column ? codeWidth : nil, alignment: .leading)
     }
 }
@@ -117,13 +132,14 @@ struct LedgerAmounts: View {
     var prominent = false
     var signed = false
     var dividers = false
+    var tint: Color = LedgerStyle.ink
 
     var body: some View {
         let amounts = totals.amounts(preferred: preferred)
-        VStack(alignment: .trailing, spacing: 3) {
+        VStack(alignment: .trailing, spacing: 2) {
             if amounts.isEmpty {
                 if let preferred { amount(.init(number: 0, currency: preferred), code: showCode) }
-                else { Text("—").font(.footnote).foregroundStyle(LedgerStyle.muted) }
+                else { Text("—").font(.footnote).foregroundStyle(LedgerStyle.faint) }
             } else {
                 ForEach(amounts, id: \.currency) { value in
                     if dividers && value.currency != amounts.first?.currency { LedgerRule() }
@@ -135,19 +151,7 @@ struct LedgerAmounts: View {
     }
 
     private func amount(_ value: LedgerAmount, code: Bool) -> some View {
-        LedgerAmountText(amount: value, showCode: code, signed: signed, prominent: prominent, column: dividers)
-    }
-}
-
-struct LedgerPageTitle: View {
-    var title: String
-
-    var body: some View {
-        Text(verbatim: title)
-            .font(.system(.largeTitle, design: .serif).weight(.medium))
-            .tracking(-0.7)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(.isHeader)
+        LedgerAmountText(amount: value, showCode: code, signed: signed, prominent: prominent, tint: tint, column: dividers)
     }
 }
 
@@ -158,6 +162,59 @@ struct LedgerAccountPath: View {
         Text(verbatim: path.replacingOccurrences(of: ":", with: ":\u{200B}"))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel(Text(verbatim: path))
+    }
+}
+
+struct LedgerFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 3
+
+    private struct Row {
+        var items: [(index: Int, size: CGSize)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let rows = makeRows(maxWidth: maxWidth, subviews: subviews)
+        let width = rows.map(\.width).max() ?? 0
+        let height = rows.reduce(0) { $0 + $1.height } + CGFloat(max(0, rows.count - 1)) * lineSpacing
+        return CGSize(width: proposal.width ?? width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = makeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                let targetWidth = min(item.size.width, bounds.width)
+                let subProposal = ProposedViewSize(width: targetWidth, height: item.size.height)
+                subviews[item.index].place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: subProposal)
+                x += targetWidth + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private func makeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        let bounded = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(bounded)
+            let needed = current.items.isEmpty ? size.width : current.width + spacing + size.width
+            if !current.items.isEmpty && needed > maxWidth {
+                rows.append(current)
+                current = Row()
+            }
+            current.width = current.items.isEmpty ? size.width : current.width + spacing + size.width
+            current.height = max(current.height, size.height)
+            current.items.append((index, size))
+        }
+        if !current.items.isEmpty { rows.append(current) }
+        return rows
     }
 }
 
@@ -185,8 +242,8 @@ extension View {
         #endif
     }
 
-    func ledgerPanel(radius: CGFloat = 17) -> some View {
+    func ledgerPanel(radius: CGFloat = 11) -> some View {
         background(LedgerStyle.surface, in: RoundedRectangle(cornerRadius: radius))
-            .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(LedgerStyle.line, lineWidth: 1).allowsHitTesting(false))
+            .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(LedgerStyle.line, lineWidth: 0.5).allowsHitTesting(false))
     }
 }

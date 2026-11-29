@@ -17,6 +17,13 @@ struct ContentView: View {
     @State private var today = LedgerDates.calendar.startOfDay(for: .now)
     @State private var pickingFolder = false
     @State private var acbSelection: (source: Int, roots: Set<String>?)?
+    @State private var statementRange = LedgerRange.year
+    @State private var statementCustom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
+    @State private var statementMode = LedgerValueMode.cad
+    @State private var statementGainBasis = LedgerGainBasis.lots
+    @State private var statementChartCurrency: String?
+    @State private var journalRange = LedgerRange.year
+    @State private var journalCustom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
     private let previewSample: Bool
 
     init(tab: Tab = .income, previewSample: Bool = false) {
@@ -33,8 +40,21 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $tab) {
             ForEach(Tab.allCases) { item in
-                LedgerTab(tab: item, isActive: tab == item, store: store, reports: reports, today: today, acbRoots: acbRoots,
-                          openFolder: { pickingFolder = true }, saveACBRoots: saveACBRoots)
+                LedgerTab(
+                    tab: item,
+                    isActive: tab == item,
+                    store: store,
+                    reports: reports,
+                    today: today,
+                    acbRoots: acbRoots,
+                    range: item == .journal ? $journalRange : $statementRange,
+                    custom: item == .journal ? $journalCustom : $statementCustom,
+                    mode: item == .journal ? .constant(.cad) : $statementMode,
+                    gainBasis: item == .journal ? .constant(.lots) : $statementGainBasis,
+                    chartCurrency: item == .journal ? .constant(nil) : $statementChartCurrency,
+                    openFolder: { pickingFolder = true },
+                    saveACBRoots: saveACBRoots
+                )
                     .tabItem { Label(item.rawValue, systemImage: item.icon) }
                     .tag(item)
             }
@@ -42,6 +62,9 @@ struct ContentView: View {
         // A new source must never inherit a navigation route, modal, or scroll position.
         // A revision on the same source deliberately does not change this identity.
         .id(store.sourceID)
+        .onChange(of: store.sourceID) { _, _ in
+            statementChartCurrency = nil
+        }
         .background(LedgerStyle.background.ignoresSafeArea())
         .foregroundStyle(LedgerStyle.ink)
         .tint(LedgerStyle.accent)
@@ -134,6 +157,11 @@ private struct LedgerTab: View {
     let reports: ReportBuilder
     let today: Date
     let acbRoots: Set<String>
+    @Binding var range: LedgerRange
+    @Binding var custom: LedgerPeriod
+    @Binding var mode: LedgerValueMode
+    @Binding var gainBasis: LedgerGainBasis
+    @Binding var chartCurrency: String?
     let openFolder: () -> Void
     let saveACBRoots: (Set<String>) -> Void
 
@@ -154,11 +182,6 @@ private struct LedgerTab: View {
 
     @State private var path: [AccountRoute] = []
     @State private var snapshot: ReportSnapshot?
-    @State private var range = LedgerRange.year
-    @State private var custom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
-    @State private var mode = LedgerValueMode.cad
-    @State private var gainBasis = LedgerGainBasis.lots
-    @State private var chartCurrency: String?
     @State private var disclosure: [String: Bool] = [:]
     @State private var sheet: Sheet?
     @State private var journalAnchor: Date?
@@ -183,7 +206,7 @@ private struct LedgerTab: View {
     var body: some View {
         NavigationStack(path: $path) {
             surface
-                .ledgerNavigationTitle(tab.rawValue)
+                .ledgerNavigationTitle(tab.title)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { sourceMenu }
                     if let document = store.document, !document.notices.isEmpty {
@@ -223,62 +246,62 @@ private struct LedgerTab: View {
             if tab == .journal {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        masthead
+                        controlBar(presented: presented)
                         if let presented {
-                            Text(presented.request.scope.period.activityLabel)
-                                .font(.caption).foregroundStyle(LedgerStyle.muted).padding(.bottom, 5)
-                            LedgerRegister(days: presented.report.journal, today: today, canWrite: store.canWrite) {
+                            LedgerRegister(days: presented.report.journal, today: today,
+                                           preferredCurrency: presented.report.preferredCurrency,
+                                           canWrite: store.canWrite) {
                                 openTransaction($0, format: presented.report.format, source: presented.request.scope.source)
                             }
                         } else { openingPanel }
                     }
                     .scrollTargetLayout()
-                    .ledgerPageMargins()
+                    .ledgerReadableColumn()
                 }
                 .scrollPosition(id: $journalAnchor, anchor: .top)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        masthead
+                        controlBar(presented: presented)
                         if let presented { statement(presented.report, scope: presented.request.scope) }
                         else { openingPanel }
                     }
-                    .ledgerPageMargins()
+                    .ledgerReadableColumn()
                 }
             }
         }
         .environment(\.ledgerFormat, presented?.report.format ?? .standard)
     }
 
-    private var masthead: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let document = store.document {
-                Text(verbatim: store.isSample ? "Sample ledger" : document.root)
-                    .font(.caption.weight(.medium)).foregroundStyle(LedgerStyle.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            LedgerPageTitle(title: tab.title)
-            if store.document != nil {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 14) {
-                        periodMenu.fixedSize()
-                        if tab != .journal { valuation.fixedSize() }
-                    }
-                    VStack(alignment: .leading, spacing: 0) {
-                        periodMenu
-                        if tab != .journal { valuation }
+    @ViewBuilder private func controlBar(presented: ReportSnapshot?) -> some View {
+        if let document = store.document {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    periodMenu
+                    if tab != .journal { valuation }
+                    Spacer(minLength: 4)
+                    if tab == .journal, let presented {
+                        Text(presented.request.scope.period.activityLabel)
+                            .font(.caption)
+                            .foregroundStyle(LedgerStyle.faint)
+                            .lineLimit(1)
+                    } else {
+                        Text(verbatim: store.isSample ? "sample" : document.root)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(LedgerStyle.faint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                 }
+                .padding(.horizontal, LedgerStyle.margin)
+                .padding(.vertical, 6)
+                LedgerRule()
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
     }
 
     @ViewBuilder private var openingPanel: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            LedgerRule().padding(.bottom, 6)
+        VStack(alignment: .leading, spacing: 8) {
             switch store.state {
             case .starting, .opening:
                 LedgerLoadingLabel(title: "Opening ledger…")
@@ -287,17 +310,32 @@ private struct LedgerTab: View {
             case .empty:
                 Text("No ledger open").font(.headline)
                 Text("Choose your ledger folder in Files.").font(.subheadline).foregroundStyle(LedgerStyle.muted)
-                Button(action: openFolder) { Text("Open Ledger Folder").frame(minHeight: 44) }
-                Button { Task { await store.exploreSample() } } label: { Text("Explore Sample").frame(minHeight: 44) }
+                HStack(spacing: 12) {
+                    Button(action: openFolder) {
+                        Text("Open Ledger Folder")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(LedgerStyle.accentTint, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    Button { Task { await store.exploreSample() } } label: {
+                        Text("Explore Sample")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                    }
+                }
+                .padding(.top, 4)
             case .failed(let message):
                 Text("Couldn’t open ledger").font(.headline)
                 Text(message).font(.subheadline).foregroundStyle(LedgerStyle.muted)
-                Button { Task { await store.retry() } } label: { Text("Retry").frame(minWidth: 44, minHeight: 44) }
-                Button(action: openFolder) { Text("Choose Folder").frame(minHeight: 44) }
+                HStack(spacing: 12) {
+                    Button { Task { await store.retry() } } label: { Text("Retry").frame(minWidth: 44, minHeight: 44) }
+                    Button(action: openFolder) { Text("Choose Folder").frame(minHeight: 44) }
+                }
             }
         }
-        .font(.subheadline.weight(.semibold))
-        .padding(.top, 12)
+        .font(.subheadline)
+        .padding(.horizontal, LedgerStyle.margin)
+        .padding(.top, 16)
     }
 
     private var sourceMenu: some View {
@@ -334,7 +372,7 @@ private struct LedgerTab: View {
                 }
             }
         } label: {
-            filterLabel(range == .custom ? "Custom dates" : range.rawValue, symbol: "calendar")
+            filterChip(range == .custom ? "Custom" : range.rawValue, symbol: "calendar")
         }
         .ledgerInlineMenu()
         .accessibilityLabel("Period: \(range.rawValue)")
@@ -362,25 +400,26 @@ private struct LedgerTab: View {
                 }
             }
         } label: {
-            filterLabel(mode == .market && gainBasis == .acb ? "Market · ACB" : mode.rawValue, symbol: "scale.3d")
+            filterChip(mode == .market && gainBasis == .acb ? "Market · ACB" : mode.rawValue, symbol: "scale.3d")
         }
         .ledgerInlineMenu()
         .accessibilityLabel("Display: \(request.scope.modeLabel)")
     }
 
-    private func filterLabel(_ title: String, symbol: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol).font(.subheadline)
-            Text(title).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-            Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(LedgerStyle.faint)
+    private func filterChip(_ title: String, symbol: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).font(.caption2).foregroundStyle(LedgerStyle.muted)
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(LedgerStyle.ink)
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(LedgerStyle.faint)
         }
-        .foregroundStyle(LedgerStyle.accent)
-        .frame(minWidth: 44, minHeight: 44)
-        .contentShape(Rectangle())
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(LedgerStyle.surface, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(LedgerStyle.line, lineWidth: 0.5))
+        .contentShape(Rectangle().inset(by: -4))
     }
 
     @ViewBuilder private func statement(_ report: LedgerReport, scope: ReportScope) -> some View {
-        LedgerRule()
         StatementSummary(report: report, balance: tab == .balance, period: scope.period, mode: scope.mode, selectedCurrency: $chartCurrency)
         ForEach(tab.categories, id: \.self) { category in
             if let root = report.sections[category] {
@@ -475,36 +514,44 @@ private struct AccountPage: View {
         LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        LedgerPageTitle(title: name)
-                        LedgerAccountPath(path: route.path)
-                            .font(.subheadline.monospaced()).foregroundStyle(LedgerStyle.muted)
-                        Text("Includes subaccounts · \(route.scope.modeLabel)")
-                            .font(.caption).foregroundStyle(LedgerStyle.muted)
-                    }
-                    .padding(.top, 8).padding(.bottom, 16)
+                    LedgerAccountPath(path: route.path)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(LedgerStyle.muted)
+                        .padding(.horizontal, LedgerStyle.margin)
+                        .padding(.vertical, 6)
+                    LedgerRule()
                     if let report {
-                        AccountSummary(row: report.account(at: route.path), balance: balance, period: route.scope.period, preferred: report.preferredCurrency)
-                        VStack(alignment: .leading, spacing: 5) {
-                            LedgerRule().padding(.bottom, 4)
-                            Text("Activity").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                            if balance {
-                                Text(route.scope.period.activityLabel).font(.subheadline).foregroundStyle(LedgerStyle.muted)
+                        let sign = store.document?.category(of: route.path)?.displaySign ?? 1
+                        AccountSummary(row: report.account(at: route.path), balance: balance, sign: sign,
+                                       period: route.scope.period, preferred: report.preferredCurrency,
+                                       modeLabel: route.scope.modeLabel)
+                        if balance {
+                            LedgerRule()
+                            HStack {
+                                Text("Activity · \(route.scope.period.activityLabel)")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(LedgerStyle.muted)
+                                Spacer(minLength: 0)
                             }
+                            .padding(.horizontal, LedgerStyle.margin)
+                            .padding(.vertical, 6)
                         }
-                        .padding(.top, 18).padding(.bottom, 6)
-                        LedgerRegister(days: report.journal, today: today, account: route.path, canWrite: store.canWrite) { tx in
+                        LedgerRegister(days: report.journal, today: today, account: route.path,
+                                       preferredCurrency: report.preferredCurrency, canWrite: store.canWrite) { tx in
                             open(tx, report.format)
                         }
-                    } else { LedgerLoadingLabel(title: "Preparing account…") }
+                    } else {
+                        LedgerLoadingLabel(title: "Preparing account…")
+                            .padding(.horizontal, LedgerStyle.margin)
+                    }
                 }
                 .scrollTargetLayout()
-                .ledgerPageMargins()
+                .ledgerReadableColumn()
             }
             .scrollPosition(id: $anchor, anchor: .top)
         }
         .environment(\.ledgerFormat, report?.format ?? .standard)
-        .ledgerNavigationTitle("Account")
+        .ledgerNavigationTitle(name)
         .task(id: isActive ? request : nil) {
             let request = request
             guard isActive, route.scope.source == store.sourceID, snapshot?.request != request, let document = store.document,
@@ -598,7 +645,7 @@ private struct LedgerLoadingLabel: View {
     var body: some View {
         HStack(spacing: 10) {
             ProgressView().accessibilityHidden(true)
-            Text(title).font(.subheadline).foregroundStyle(LedgerStyle.muted)
+            Text(title).font(.footnote).foregroundStyle(LedgerStyle.muted)
         }
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
@@ -606,9 +653,8 @@ private struct LedgerLoadingLabel: View {
 }
 
 private extension View {
-    func ledgerPageMargins() -> some View {
-        padding(.horizontal, LedgerStyle.margin)
-            .padding(.bottom, 18)
+    func ledgerReadableColumn() -> some View {
+        padding(.bottom, 24)
             .frame(maxWidth: LedgerStyle.readableWidth)
             .frame(maxWidth: .infinity)
     }
@@ -659,7 +705,7 @@ private struct LedgerNoticesView: View {
         NavigationStack {
             List(notices) { item in
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.location).font(.caption.monospaced()).foregroundStyle(LedgerStyle.muted)
+                    Text(verbatim: item.location).font(.system(.caption, design: .monospaced)).foregroundStyle(LedgerStyle.muted)
                     Text(item.message).font(.subheadline).foregroundStyle(LedgerStyle.ink)
                 }
                 .padding(.vertical, 3)

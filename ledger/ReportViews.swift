@@ -7,77 +7,233 @@ struct StatementSummary: View {
     var period: LedgerPeriod
     var mode: LedgerValueMode
     @Binding var selectedCurrency: String?
-    @ScaledMetric(relativeTo: .largeTitle) private var totalSize = 44.0
+    @State private var scrubbedIndex: Int?
 
     var body: some View {
         let codes = report.currencies(balance: balance, target: mode.currency)
         let currency = selectedCurrency.flatMap { codes.contains($0) ? $0 : nil } ?? codes.first ?? report.preferredCurrency
-        let amount = (balance ? report.netWorth : report.netIncome).values[currency, default: 0]
-        VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    heading.fixedSize()
-                    Spacer(minLength: 0)
-                    interval.fixedSize()
-                }
-                VStack(alignment: .leading, spacing: 3) { heading; interval }
+        let activeIndex = scrubbedIndex.flatMap { report.points.indices.contains($0) ? $0 : nil }
+
+        VStack(alignment: .leading, spacing: 7) {
+            if balance {
+                balanceHeader(currency: currency, codes: codes, activeIndex: activeIndex)
+            } else {
+                incomeHeader(currency: currency, codes: codes, activeIndex: activeIndex)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    total(amount, currency: currency, showCode: codes.count == 1).fixedSize()
-                    if codes.count > 1 { currencyPicker(codes, currency: currency).fixedSize() }
-                }
-                VStack(alignment: .leading, spacing: 0) {
-                    total(amount, currency: currency, showCode: codes.count == 1)
-                    if codes.count > 1 { currencyPicker(codes, currency: currency) }
-                }
+            StatementPlot(points: report.points, cadence: report.chartCadence, balance: balance,
+                          currency: currency, selectedIndex: $scrubbedIndex)
+            if balance, let comparison = report.comparison {
+                comparisonBar(comparison, currency: currency)
             }
-            StatementPlot(points: report.points, cadence: report.chartCadence, balance: balance, currency: currency)
-                .padding(.top, 4)
-            if !balance {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { incomeKey.fixedSize(); expenseKey.fixedSize() }
-                    VStack(alignment: .leading, spacing: 4) { incomeKey; expenseKey }
-                }
-                .accessibilityHidden(true)
-            } else if let comparison = report.comparison {
-                LedgerRule().padding(.top, 4)
-                if let issue = comparison.issue {
-                    Label(issue, systemImage: "info.circle")
-                        .font(.caption).foregroundStyle(LedgerStyle.clay)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, LedgerStyle.margin)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .onChange(of: period) { _, _ in scrubbedIndex = nil }
+        .onChange(of: currency) { _, _ in scrubbedIndex = nil }
+    }
+
+    private func scrubDateLabel(for point: LedgerChartPoint) -> String {
+        if balance { return "As of \(point.date.ledgerDayLabel)" }
+        if report.chartCadence == .daily { return point.date.ledgerDayLabel }
+        return point.date.formatted(.dateTime.month(.wide).year())
+    }
+
+    private func incomeHeader(currency: String, codes: [String], activeIndex: Int?) -> some View {
+        let activePoint = activeIndex.map { report.points[$0] }
+        let incomeVal: Decimal
+        let expenseVal: Decimal
+        let netVal: Decimal
+        if let activePoint {
+            incomeVal = -(activePoint.income.values[currency] ?? 0)
+            expenseVal = activePoint.expenses.values[currency] ?? 0
+            netVal = incomeVal - expenseVal
+        } else {
+            incomeVal = report.sections[.income]?.totals.values[currency] ?? 0
+            expenseVal = report.sections[.expenses]?.totals.values[currency] ?? 0
+            netVal = report.netIncome.values[currency] ?? 0
+        }
+        let showCode = codes.count == 1
+        let netTint: Color = netVal > 0 ? LedgerStyle.positive : netVal < 0 ? LedgerStyle.clay : LedgerStyle.ink
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(activePoint.map(scrubDateLabel(for:)) ?? period.activityLabel)
+                    .font(.caption.weight(activePoint != nil ? .semibold : .regular))
+                    .foregroundStyle(activePoint != nil ? LedgerStyle.accent : LedgerStyle.muted)
+                Spacer(minLength: 0)
+                if codes.count > 1 {
+                    currencyPicker(codes, currency: currency)
                 } else {
-                    let gainCurrency = comparison.basis == .acb ? "CAD" : currency
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 24) {
-                            gain("Unrealized", values: comparison.unrealized, currency: gainCurrency).fixedSize()
-                            gain("Realized", values: comparison.realized, currency: gainCurrency).fixedSize()
+                    Text(verbatim: currency)
+                        .font(.system(.caption2, design: .monospaced).weight(.medium))
+                        .foregroundStyle(LedgerStyle.faint)
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    metricCell(title: "Income", swatch: LedgerStyle.plotIncome,
+                               amount: .init(number: incomeVal, currency: currency), showCode: false)
+                    metricCell(title: "Expenses", swatch: LedgerStyle.plotExpenses,
+                               amount: .init(number: expenseVal, currency: currency), showCode: false)
+                    Spacer(minLength: 4)
+                    metricCell(title: "Net", swatch: nil,
+                               amount: .init(number: netVal, currency: currency),
+                               showCode: false, signed: true, tint: netTint, alignment: .trailing)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    metricRow(title: "Income", swatch: LedgerStyle.plotIncome,
+                              amount: .init(number: incomeVal, currency: currency), showCode: showCode)
+                    metricRow(title: "Expenses", swatch: LedgerStyle.plotExpenses,
+                              amount: .init(number: expenseVal, currency: currency), showCode: showCode)
+                    metricRow(title: "Net", swatch: nil,
+                              amount: .init(number: netVal, currency: currency), showCode: showCode, signed: true, tint: netTint)
+                }
+            }
+        }
+    }
+
+    private func balanceHeader(currency: String, codes: [String], activeIndex: Int?) -> some View {
+        let activePoint = activeIndex.map { report.points[$0] }
+        let showCode = codes.count == 1
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(activePoint.map(scrubDateLabel(for:)) ?? "As of \(period.end.ledgerDayLabel)")
+                    .font(.caption.weight(activePoint != nil ? .semibold : .regular))
+                    .foregroundStyle(activePoint != nil ? LedgerStyle.accent : LedgerStyle.muted)
+                Spacer(minLength: 0)
+                if codes.count > 1 {
+                    currencyPicker(codes, currency: currency)
+                } else {
+                    Text(verbatim: currency)
+                        .font(.system(.caption2, design: .monospaced).weight(.medium))
+                        .foregroundStyle(LedgerStyle.faint)
+                }
+            }
+            if let activeIndex, let activePoint {
+                let current = activePoint.netWorth.values[currency] ?? 0
+                let first = report.points.first?.netWorth.values[currency] ?? current
+                let periodDelta = current - first
+                let priorDelta: Decimal? = activeIndex > 0 ? current - (report.points[activeIndex - 1].netWorth.values[currency] ?? 0) : nil
+                let stepTitle = report.chartCadence == .daily ? "Day Δ" : "Month Δ"
+                let periodTint: Color = periodDelta > 0 ? LedgerStyle.positive : periodDelta < 0 ? LedgerStyle.clay : LedgerStyle.muted
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 14) {
+                        metricCell(title: "Net worth", swatch: LedgerStyle.plotIncome,
+                                   amount: .init(number: current, currency: currency),
+                                   showCode: false, prominent: true)
+                        Spacer(minLength: 4)
+                        if let priorDelta {
+                            let priorTint: Color = priorDelta > 0 ? LedgerStyle.positive : priorDelta < 0 ? LedgerStyle.clay : LedgerStyle.muted
+                            metricCell(title: stepTitle, swatch: nil,
+                                       amount: .init(number: priorDelta, currency: currency),
+                                       showCode: false, signed: true, tint: priorTint, alignment: .trailing)
                         }
-                        VStack(alignment: .leading, spacing: 8) {
-                            gain("Unrealized", values: comparison.unrealized, currency: gainCurrency)
-                            gain("Realized", values: comparison.realized, currency: gainCurrency)
+                        metricCell(title: "Period Δ", swatch: nil,
+                                   amount: .init(number: periodDelta, currency: currency),
+                                   showCode: false, signed: true, tint: periodTint, alignment: .trailing)
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        metricRow(title: "Net worth", swatch: LedgerStyle.plotIncome,
+                                  amount: .init(number: current, currency: currency), showCode: showCode, prominent: true)
+                        if let priorDelta {
+                            let priorTint: Color = priorDelta > 0 ? LedgerStyle.positive : priorDelta < 0 ? LedgerStyle.clay : LedgerStyle.muted
+                            metricRow(title: stepTitle, swatch: nil,
+                                      amount: .init(number: priorDelta, currency: currency), showCode: showCode, signed: true, tint: priorTint)
+                        }
+                        metricRow(title: "Period Δ", swatch: nil,
+                                  amount: .init(number: periodDelta, currency: currency), showCode: showCode, signed: true, tint: periodTint)
+                    }
+                }
+            } else {
+                let netWorth = report.netWorth.values[currency] ?? 0
+                let assets = report.sections[.assets]?.totals.values[currency] ?? 0
+                let liabilities = report.sections[.liabilities]?.totals.values[currency] ?? 0
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 14) {
+                        metricCell(title: "Net worth", swatch: LedgerStyle.plotIncome,
+                                   amount: .init(number: netWorth, currency: currency),
+                                   showCode: false, prominent: true)
+                        Spacer(minLength: 4)
+                        metricCell(title: "Assets", swatch: nil,
+                                   amount: .init(number: assets, currency: currency),
+                                   showCode: false, alignment: .trailing)
+                        if liabilities != 0 {
+                            metricCell(title: "Liabilities", swatch: nil,
+                                       amount: .init(number: liabilities, currency: currency),
+                                       showCode: false, alignment: .trailing)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        metricRow(title: "Net worth", swatch: LedgerStyle.plotIncome,
+                                  amount: .init(number: netWorth, currency: currency), showCode: showCode, prominent: true)
+                        metricRow(title: "Assets", swatch: nil,
+                                  amount: .init(number: assets, currency: currency), showCode: showCode)
+                        if liabilities != 0 {
+                            metricRow(title: "Liabilities", swatch: nil,
+                                      amount: .init(number: liabilities, currency: currency), showCode: showCode)
                         }
                     }
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 12)
     }
 
-    private var heading: some View {
-        Text(balance ? "Net worth" : "Net income")
-            .font(.subheadline.weight(.semibold))
-            .accessibilityAddTraits(.isHeader)
+    private func metricCell(title: String, swatch: Color?, amount: LedgerAmount, showCode: Bool,
+                            signed: Bool = false, prominent: Bool = false, tint: Color = LedgerStyle.ink,
+                            alignment: HorizontalAlignment = .leading) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
+            HStack(spacing: 4) {
+                if let swatch {
+                    RoundedRectangle(cornerRadius: 1.5).fill(swatch).frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(LedgerStyle.muted)
+            }
+            LedgerAmountText(amount: amount, showCode: showCode, signed: signed, tint: tint,
+                             font: prominent ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .combine)
     }
 
-    private var interval: some View {
-        Text(balance ? "As of \(period.end.ledgerDayLabel)" : period.activityLabel)
-            .font(.caption).foregroundStyle(LedgerStyle.muted)
+    private func metricRow(title: String, swatch: Color?, amount: LedgerAmount, showCode: Bool,
+                           signed: Bool = false, prominent: Bool = false, tint: Color = LedgerStyle.ink) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(spacing: 5) {
+                if let swatch {
+                    RoundedRectangle(cornerRadius: 1.5).fill(swatch).frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+                Text(title).font(.caption).foregroundStyle(LedgerStyle.muted)
+            }
+            Spacer(minLength: 0)
+            LedgerAmountText(amount: amount, showCode: showCode, signed: signed, tint: tint,
+                             font: prominent ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+        }
+        .accessibilityElement(children: .combine)
     }
 
-    private func total(_ amount: Decimal, currency: String, showCode: Bool) -> some View {
-        LedgerAmountText(amount: .init(number: amount, currency: currency), showCode: showCode, signed: !balance,
-                         font: .system(size: totalSize, weight: .medium))
+    @ViewBuilder private func comparisonBar(_ comparison: LedgerMarketComparison, currency: String) -> some View {
+        if let issue = comparison.issue {
+            Label(issue, systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(LedgerStyle.clay)
+        } else {
+            let gainCurrency = comparison.basis == .acb ? "CAD" : currency
+            HStack(spacing: 16) {
+                gain("Unrealized", values: comparison.unrealized, currency: gainCurrency)
+                gain("Realized", values: comparison.realized, currency: gainCurrency)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 2)
+        }
     }
 
     private func currencyPicker(_ codes: [String], currency: String) -> some View {
@@ -89,12 +245,13 @@ struct StatementSummary: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Text(verbatim: currency).font(.caption.monospaced().weight(.medium))
-                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+            HStack(spacing: 3) {
+                Text(verbatim: currency).font(.system(.caption2, design: .monospaced).weight(.semibold))
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
             }
             .foregroundStyle(LedgerStyle.accent)
-            .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(LedgerStyle.inset, in: Capsule())
             .contentShape(Rectangle())
         }
         .ledgerInlineMenu()
@@ -102,26 +259,16 @@ struct StatementSummary: View {
     }
 
     private func gain(_ title: String, values: LedgerTotals, currency: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(LedgerStyle.muted)
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text(title).font(.caption2.weight(.medium)).foregroundStyle(LedgerStyle.muted)
             if let number = values.values[currency] {
-                LedgerAmountText(amount: .init(number: number, currency: currency), signed: true,
-                                 tint: number < 0 ? LedgerStyle.clay : LedgerStyle.accent)
+                LedgerAmountText(amount: .init(number: number, currency: currency), showCode: true, signed: true,
+                                 tint: number < 0 ? LedgerStyle.clay : LedgerStyle.positive, quiet: true)
             } else {
-                Text("—").font(.footnote).foregroundStyle(LedgerStyle.muted)
+                Text("—").font(.caption).foregroundStyle(LedgerStyle.faint)
             }
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private var incomeKey: some View { key("Income", color: LedgerStyle.plotIncome) }
-    private var expenseKey: some View { key("Expenses", color: LedgerStyle.plotExpenses) }
-
-    private func key(_ title: String, color: Color) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 1).fill(color).frame(width: 8, height: 8)
-            Text(title).font(.caption2).foregroundStyle(LedgerStyle.muted)
-        }
     }
 }
 
@@ -138,6 +285,8 @@ private struct StatementPlot: View {
     var cadence: LedgerChartCadence
     var balance: Bool
     var currency: String
+    @Binding var selectedIndex: Int?
+    @State private var rawSelection: Double?
     @ScaledMetric(relativeTo: .caption2) private var height = 96.0
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -154,60 +303,110 @@ private struct StatementPlot: View {
     var body: some View {
         let samples = samples
         let ys = balance ? samples.map(\.worth) : samples.flatMap { [$0.income, $0.expenses, 0] }
-        let ticks = Self.grid(for: ys, balance: balance)
-        let bounds = (ticks.first ?? 0)...(ticks.last ?? 1)
+        let scale = StatementChartScale.make(values: ys, balance: balance)
+        let bounds = scale.domain
+        let ticks = scale.ticks
         let last = max(0, samples.count - 1)
-        let labelIndices = typeSize.isAccessibilitySize ? [0, last] : [0, last / 2, last]
-        let xLabels = Array(Set(labelIndices)).sorted().map(Double.init)
+        let xTicks = StatementChartXAxis.make(dates: samples.map(\.date), cadence: cadence, sparse: typeSize.isAccessibilitySize)
         let unit = cadence == .daily ? "Day" : "Month"
-        // Keep bars inside their own slot at any density, without oversized bars in sparse views.
-        let halfWidth = min(0.36, 0.035 * Double(samples.count))
-        let crossesYears = if let first = points.first?.date, let last = points.last?.date {
-            !LedgerDates.calendar.isDate(first, equalTo: last, toGranularity: .year)
-        } else { false }
-        Chart(samples) { point in
-            let x = Double(point.id)
-            let date = point.date.formatted(cadence == .daily ? .dateTime.month(.wide).day().year() : .dateTime.month(.wide).year())
-            if balance {
-                AreaMark(x: .value(unit, x), yStart: .value("Lower bound", bounds.lowerBound), yEnd: .value("Net worth", point.worth))
-                    .foregroundStyle(LedgerStyle.plotIncome.opacity(0.12))
+        let halfWidth = min(0.40, 0.06 * Double(max(1, samples.count)))
+        let xDomain: ClosedRange<Double> = balance
+            ? (last == 0 ? -0.5...0.5 : -0.08...(Double(last) + 0.12))
+            : -0.45...(Double(last) + 0.45)
+        let active = selectedIndex.flatMap { samples.indices.contains($0) ? $0 : nil }
+
+        Chart {
+            if let active {
+                RuleMark(x: .value(unit, Double(active)))
+                    .foregroundStyle(LedgerStyle.faint.opacity(0.65))
+                    .lineStyle(StrokeStyle(lineWidth: 0.75))
                     .accessibilityHidden(true)
-                LineMark(x: .value(unit, x), y: .value("Net worth", point.worth))
-                    .foregroundStyle(LedgerStyle.plotIncome).lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                    .accessibilityLabel(date)
-                if point.id == last {
-                    PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
-                        .foregroundStyle(LedgerStyle.plotIncome).symbolSize(29)
+            }
+            ForEach(samples) { point in
+                let x = Double(point.id)
+                let date = point.date.formatted(cadence == .daily ? .dateTime.month(.wide).day().year() : .dateTime.month(.wide).year())
+                if balance {
+                    AreaMark(x: .value(unit, x), yStart: .value("Lower bound", bounds.lowerBound), yEnd: .value("Net worth", point.worth))
+                        .foregroundStyle(LinearGradient(colors: [LedgerStyle.plotIncome.opacity(0.18), LedgerStyle.plotIncome.opacity(0.01)],
+                                                        startPoint: .top, endPoint: .bottom))
                         .accessibilityHidden(true)
+                    LineMark(x: .value(unit, x), y: .value("Net worth", point.worth))
+                        .foregroundStyle(LedgerStyle.plotIncome)
+                        .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+                        .accessibilityLabel(date)
+                    if let active, point.id == active {
+                        PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
+                            .foregroundStyle(LedgerStyle.plotIncome.opacity(0.26))
+                            .symbolSize(110)
+                            .accessibilityHidden(true)
+                        PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
+                            .foregroundStyle(LedgerStyle.plotIncome)
+                            .symbolSize(34)
+                            .accessibilityHidden(true)
+                    } else if active == nil && point.id == last {
+                        PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
+                            .foregroundStyle(LedgerStyle.plotIncome)
+                            .symbolSize(24)
+                            .accessibilityHidden(true)
+                    }
+                } else {
+                    let dimmed = active != nil && active != point.id
+                    flowBars(point, x: x, halfWidth: halfWidth, unit: unit, date: date, dimmed: dimmed)
                 }
-            } else {
-                flowBars(point, x: x, halfWidth: halfWidth, unit: unit, date: date)
             }
         }
         .accessibilityLabel(balance ? "Net worth over time" : cadence == .daily ? "Income and expenses by day" : "Income and expenses by month")
-        .chartXScale(domain: -0.5...(Double(last) + 0.5))
+        .chartXScale(domain: xDomain)
         .chartYScale(domain: bounds)
+        .chartXSelection(value: $rawSelection)
+        .onChange(of: rawSelection) { _, value in
+            guard let value, !samples.isEmpty else {
+                selectedIndex = nil
+                return
+            }
+            let clamped = min(max(0, Int(value.rounded())), samples.count - 1)
+            if selectedIndex != clamped { selectedIndex = clamped }
+        }
+        .sensoryFeedback(.selection, trigger: selectedIndex) { _, next in next != nil }
         .chartXAxis {
-            AxisMarks(values: xLabels) { value in
-                let index = value.as(Double.self).map(Int.init)
-                AxisValueLabel(centered: false, anchor: last == 0 ? .center : index == last ? .trailing : index == 0 ? .leading : .center) {
-                    if let i = index, samples.indices.contains(i) {
-                        Text(dateLabel(samples[i].date, crossesYears: crossesYears))
-                            .font(.caption2).foregroundStyle(LedgerStyle.muted)
+            // Reserve a consistent X-axis band; render labels via ChartProxy so each label is
+            // geometrically centered on its exact bar or data point.
+            AxisMarks(values: [0.0]) { _ in
+                AxisValueLabel { Color.clear.frame(width: 1, height: 13) }
+            }
+        }
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                if let plotAnchor = proxy.plotFrame {
+                    let frame = geo[plotAnchor]
+                    ForEach(xTicks, id: \.index) { tick in
+                        if let x = proxy.position(forX: Double(tick.index)) {
+                            let isSelected = active == tick.index
+                            let estHalf = CGFloat(tick.label.count) * 3.1
+                            let minX = frame.minX + estHalf
+                            let maxX = max(minX, frame.maxX - estHalf)
+                            let clampedX = min(max(frame.minX + x, minX), maxX)
+                            Text(verbatim: tick.label)
+                                .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular).monospacedDigit())
+                                .foregroundStyle(isSelected ? LedgerStyle.accent : LedgerStyle.faint)
+                                .fixedSize()
+                                .position(x: clampedX, y: frame.maxY + 9)
+                        }
                     }
                 }
             }
+            .allowsHitTesting(false)
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: ticks) { value in
                 let isZero = value.as(Double.self) == 0
-                AxisGridLine(stroke: StrokeStyle(lineWidth: isZero ? 1 : 0.7, dash: isZero ? [] : [2, 3]))
-                    .foregroundStyle(isZero ? LedgerStyle.faint : LedgerStyle.line)
+                AxisGridLine(stroke: StrokeStyle(lineWidth: isZero ? 0.75 : 0.5, dash: isZero ? [] : [2, 3]))
+                    .foregroundStyle(isZero ? LedgerStyle.faint.opacity(0.75) : LedgerStyle.line)
                 AxisValueLabel {
                     if let n = value.as(Double.self) {
                         Text(n.formatted(.number.notation(.compactName).precision(.fractionLength(0...2))))
-                            .font(.caption2.monospacedDigit()).foregroundStyle(LedgerStyle.muted)
-                            .padding(.trailing, 4)
+                            .font(.system(size: 10).monospacedDigit()).foregroundStyle(LedgerStyle.faint)
+                            .padding(.trailing, 2)
                     }
                 }
             }
@@ -217,14 +416,14 @@ private struct StatementPlot: View {
     }
 
     @ChartContentBuilder
-    private func flowBars(_ point: Sample, x: Double, halfWidth: Double, unit: String, date: String) -> some ChartContent {
-        // Share one column across zero. Split it only when a refund or reversal would hide a bar.
+    private func flowBars(_ point: Sample, x: Double, halfWidth: Double, unit: String, date: String, dimmed: Bool) -> some ChartContent {
         let sameSide = (point.income > 0 && point.expenses > 0) || (point.income < 0 && point.expenses < 0)
         let innerEdge = sameSide ? halfWidth * 0.1 : -halfWidth
+        let opacity = dimmed ? 0.34 : 1.0
         flowBar("Income", amount: point.income, from: x - halfWidth, to: x - innerEdge,
-                unit: unit, date: date, color: LedgerStyle.plotIncome)
+                unit: unit, date: date, color: LedgerStyle.plotIncome.opacity(opacity))
         flowBar("Expenses", amount: point.expenses, from: x + innerEdge, to: x + halfWidth,
-                unit: unit, date: date, color: LedgerStyle.plotExpenses)
+                unit: unit, date: date, color: LedgerStyle.plotExpenses.opacity(opacity))
     }
 
     private func flowBar(_ title: String, amount: Double, from: Double, to: Double,
@@ -232,38 +431,9 @@ private struct StatementPlot: View {
         RectangleMark(xStart: .value(unit, from), xEnd: .value(unit, to),
                       yStart: .value(title, min(0, amount)), yEnd: .value(title, max(0, amount)))
             .foregroundStyle(color)
+            .cornerRadius(1.5)
             .accessibilityLabel("\(title), \(date)")
             .accessibilityValue(amount.formatted(.currency(code: currency)))
-    }
-
-    private func dateLabel(_ date: Date, crossesYears: Bool) -> String {
-        let format = Date.FormatStyle().month(.abbreviated)
-        if cadence == .daily { return date.formatted(format.day()) }
-        return date.formatted(crossesYears ? format.year(.twoDigits) : format)
-    }
-
-    private static func grid(for values: [Double], balance: Bool) -> [Double] {
-        var minY = values.min() ?? 0
-        var maxY = values.max() ?? 0
-        guard minY.isFinite && maxY.isFinite else { return [0, 1] }
-        if minY == maxY {
-            if minY == 0 { return [0, 0.5, 1] }
-            let delta = abs(minY) * 0.025
-            minY -= delta
-            maxY += delta
-        } else if balance {
-            let delta = (maxY - minY) * 0.10
-            minY -= delta
-            maxY += delta
-        }
-        let raw = (maxY - minY) / 2.4
-        let scale = pow(10, floor(log10(raw)))
-        let unit = ([1.0, 2, 2.5, 5, 10].first { $0 >= raw / scale } ?? 10) * scale
-        guard unit.isFinite && unit > 0 else { return [0, 1] }
-        let start = floor(minY / unit)
-        let end = ceil(maxY / unit)
-        guard end > start else { return [minY, maxY] }
-        return (0...Int(end - start)).map { (start + Double($0)) * unit }
     }
 }
 
@@ -274,6 +444,7 @@ struct AccountTable: View {
     @Binding var overrides: [String: Bool]
     var openAccount: (String) -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.displayScale) private var scale
 
     private func collapsed(_ path: String) -> Bool { overrides[path] ?? defaults.contains(path) }
 
@@ -281,13 +452,27 @@ struct AccountTable: View {
         let rows = visibleRows
         let multi = root.currencies.count > 1
         let currency = root.currencies.count == 1 ? root.currencies.first : preferred
+        let step: CGFloat = typeSize.isAccessibilitySize ? 6 : 14
+
         ForEach(rows, id: \.node.path) { row in
             let isRoot = row.depth == 0
-            let indent = CGFloat(min(4, row.depth)) * (typeSize.isAccessibilitySize ? 4 : 10)
+            let clampedDepth = min(5, row.depth)
+            let indent = CGFloat(max(0, clampedDepth - 1)) * step
             VStack(spacing: 0) {
-                LedgerRule().padding(.leading, isRoot ? 0 : 44 + indent)
-                HStack(spacing: 0) {
-                    disclosure(row.node)
+                if isRoot {
+                    LedgerRule()
+                } else if row.depth == 1 {
+                    LedgerRule(opacity: 0.85)
+                } else {
+                    LedgerRule(opacity: 0.65)
+                        .padding(.leading, LedgerStyle.margin + indent + 18)
+                }
+                HStack(alignment: .top, spacing: 0) {
+                    if !isRoot && clampedDepth > 1 {
+                        Color.clear.frame(width: indent, height: 1)
+                            .accessibilityHidden(true)
+                    }
+                    disclosure(row.node, isRoot: isRoot)
                     Button { openAccount(row.node.path) } label: {
                         AccountTableLabel(node: row.node, isRoot: isRoot, preferred: currency, showCode: multi || isRoot)
                     }
@@ -295,22 +480,45 @@ struct AccountTable: View {
                     .accessibilityAddTraits(isRoot ? .isHeader : [])
                     .accessibilityHint("View account totals and activity")
                 }
-                .padding(.leading, indent)
+                .padding(.horizontal, LedgerStyle.margin)
+                .background(alignment: .leading) {
+                    if !isRoot && clampedDepth > 1 {
+                        HStack(spacing: 0) {
+                            ForEach(1..<clampedDepth, id: \.self) { _ in
+                                ZStack(alignment: .leading) {
+                                    Color.clear.frame(width: step)
+                                    Rectangle()
+                                        .fill(LedgerStyle.line.opacity(0.65))
+                                        .frame(width: 1 / max(1, scale))
+                                        .padding(.leading, 6)
+                                }
+                            }
+                        }
+                        .padding(.leading, LedgerStyle.margin)
+                        .accessibilityHidden(true)
+                    }
+                }
+                .background(isRoot ? LedgerStyle.surface : Color.clear)
+                if isRoot && (row.node.children.isEmpty || collapsed(row.node.path)) {
+                    LedgerRule()
+                }
             }
             .padding(.top, isRoot ? 8 : 0)
         }
     }
 
-    @ViewBuilder private func disclosure(_ node: LedgerAccountRow) -> some View {
+    @ViewBuilder private func disclosure(_ node: LedgerAccountRow, isRoot: Bool) -> some View {
+        let rowHeight: CGFloat = isRoot ? 33 : 30
         if node.children.isEmpty {
-            Color.clear.frame(width: 44, height: 1).accessibilityHidden(true)
+            Color.clear.frame(width: isRoot ? 4 : 18, height: 1).accessibilityHidden(true)
         } else {
             let isClosed = collapsed(node.path)
             Button { overrides[node.path] = !isClosed } label: {
                 Image(systemName: isClosed ? "chevron.right" : "chevron.down")
-                    .font(.caption.weight(.semibold)).foregroundStyle(LedgerStyle.accent)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isRoot ? LedgerStyle.muted : LedgerStyle.faint)
+                    .frame(width: 18, height: rowHeight, alignment: .leading)
+                    .contentShape(Rectangle().inset(by: -6))
             }
             .buttonStyle(LedgerPress())
             .accessibilityLabel("\(isClosed ? "Expand" : "Collapse") \(node.label)")
@@ -337,44 +545,39 @@ private struct AccountTableLabel: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .trailing, spacing: 3) {
-                ViewThatFits(in: .horizontal) {
-                    if !typeSize.isAccessibilitySize, node.totals.values.count <= 1 {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            name.fixedSize()
-                            Spacer(minLength: 0)
-                            amounts.fixedSize()
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        name
-                        amounts.frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                }
-                ForEach(node.gains.amounts(preferred: preferred), id: \.currency) { gain in
-                    LedgerGainText(gain: gain, showCode: showCode || node.gains.values.count > 1)
+        ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    name.fixedSize()
+                    Spacer(minLength: 4)
+                    values.fixedSize()
                 }
             }
-            Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold)).foregroundStyle(LedgerStyle.faint)
-                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                name
+                values.frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
-        .padding(.vertical, 6)
-        .frame(minHeight: 44)
+        .padding(.vertical, isRoot ? 7 : 6)
+        .frame(minHeight: isRoot ? 33 : 30)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 
     private var name: some View {
         Text(verbatim: node.label)
-            .font(isRoot ? .headline : .subheadline.weight(node.children.isEmpty ? .regular : .semibold))
+            .font(isRoot ? .subheadline.weight(.semibold) : .footnote.weight(node.children.isEmpty ? .regular : .medium))
             .foregroundStyle(LedgerStyle.ink)
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var amounts: some View {
-        LedgerAmounts(totals: node.totals, preferred: preferred, showCode: showCode, prominent: isRoot)
+    private var values: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            LedgerAmounts(totals: node.totals, preferred: preferred, showCode: showCode, prominent: isRoot)
+            ForEach(node.gains.amounts(preferred: preferred), id: \.currency) { gain in
+                LedgerGainText(gain: gain, showCode: showCode || node.gains.values.count > 1)
+            }
+        }
     }
 }
 
@@ -383,10 +586,10 @@ private struct LedgerGainText: View {
     var showCode = true
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text("Δ").font(.caption.weight(.medium)).foregroundStyle(LedgerStyle.faint).accessibilityHidden(true)
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text("Δ").font(.caption2.weight(.medium)).foregroundStyle(LedgerStyle.faint).accessibilityHidden(true)
             LedgerAmountText(amount: gain, showCode: showCode, signed: true,
-                             tint: gain.number < 0 ? LedgerStyle.clay : LedgerStyle.accent, quiet: true)
+                             tint: gain.number < 0 ? LedgerStyle.clay : LedgerStyle.positive, quiet: true)
         }
         .accessibilityElement(children: .combine)
         .accessibilityHint("Unrealized gain or loss")
@@ -396,30 +599,60 @@ private struct LedgerGainText: View {
 struct AccountSummary: View {
     var row: LedgerAccountRow?
     var balance: Bool
+    var sign: Decimal = 1
     var period: LedgerPeriod
     var preferred: String
-    @ScaledMetric(relativeTo: .title) private var totalSize = 33.0
+    var modeLabel: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            LedgerRule().padding(.bottom, 4)
-            Text(balance ? "Balance" : "Period total").font(.headline)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    heading.fixedSize()
+                    Spacer(minLength: 4)
+                    totals.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    heading
+                    totals.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+            Text("Includes subaccounts · \(modeLabel)")
+                .font(.caption2)
+                .foregroundStyle(LedgerStyle.faint)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, LedgerStyle.margin)
+        .padding(.vertical, 10)
+        .background(LedgerStyle.surface)
+    }
+
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(balance ? "Balance" : "Period total")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(LedgerStyle.muted)
                 .accessibilityAddTraits(.isHeader)
             Text(balance ? "As of \(period.end.ledgerDayLabel)" : period.activityLabel)
-                .font(.subheadline).foregroundStyle(LedgerStyle.muted)
-            if let row {
-                let values = row.totals.amounts(preferred: preferred)
+                .font(.caption2)
+                .foregroundStyle(LedgerStyle.faint)
+        }
+    }
+
+    @ViewBuilder private var totals: some View {
+        if let row {
+            VStack(alignment: .trailing, spacing: 2) {
+                let values = row.totals.signed(sign).amounts(preferred: preferred)
                 let zeroCurrency = row.currencies.count == 1 ? row.currencies.first ?? preferred : preferred
                 ForEach(values.isEmpty ? [.init(number: 0, currency: zeroCurrency)] : values, id: \.currency) { value in
-                    LedgerAmountText(amount: value, font: .system(size: totalSize, weight: .medium))
+                    LedgerAmountText(amount: value, showCode: true, font: .headline.weight(.semibold))
                 }
                 ForEach(row.gains.amounts(preferred: preferred), id: \.currency) { gain in
                     LedgerGainText(gain: gain)
                 }
-            } else {
-                Text("No total for this account in the report.").font(.subheadline).foregroundStyle(LedgerStyle.muted)
             }
+        } else {
+            Text("—").font(.subheadline).foregroundStyle(LedgerStyle.faint)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

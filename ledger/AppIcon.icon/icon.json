@@ -1,0 +1,65 @@
+{
+  "fill" : {
+    "linear-gradient" : [
+      "extended-srgb:0.125,0.415,0.340,1.0",
+      "extended-srgb:0.060,0.220,0.195,1.0"
+    ],
+    "orientation" : {
+      "start" : { "x" : 0.5, "y" : 0.0 },
+      "stop" : { "x" : 0.5, "y" : 1.0 }
+    }
+  },
+  "fill-specializations" : [
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.095,0.165,0.150,1.0",
+          "extended-srgb:0.048,0.082,0.078,1.0"
+        ],
+        "orientation" : {
+          "start" : { "x" : 0.5, "y" : 0.0 },
+          "stop" : { "x" : 0.5, "y" : 1.0 }
+        }
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            { "value" : { "solid" : "extended-srgb:1.0,1.0,1.0,1.0" } },
+            { "appearance" : "dark", "value" : { "solid" : "extended-srgb:0.94,0.98,0.96,1.0" } }
+          ],
+          "glass" : true,
+          "image-name" : "dollar.svg",
+          "name" : "Dollar"
+        }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.42 },
+      "specular" : true,
+      "translucency" : { "enabled" : true, "value" : 0.22 }
+    },
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            { "value" : { "solid" : "extended-srgb:0.62,0.92,0.80,1.0" } },
+            { "appearance" : "dark", "value" : { "solid" : "extended-srgb:0.44,0.82,0.66,1.0" } }
+          ],
+          "glass" : true,
+          "image-name" : "orbit.svg",
+          "name" : "Orbit Arrows"
+        }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.38 },
+      "specular" : true,
+      "translucency" : { "enabled" : true, "value" : 0.52 }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [ "watchOS" ],
+    "squares" : "shared"
+  }
+}

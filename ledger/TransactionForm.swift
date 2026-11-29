@@ -57,34 +57,24 @@ struct TransactionForm: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 13) {
-                        header
-                        VStack(spacing: 0) {
-                            ForEach(postings) { posting in
-                                if posting.id != postings.first?.id { LedgerRule().padding(.horizontal, 12) }
-                                postingRow(postingBinding(for: posting), remainder: fill?.id == posting.id ? fill?.amount : nil)
-                            }
-                            LedgerRule().padding(.horizontal, 12)
-                            Button {
-                                let added = LedgerDraftPosting(currency: postings.last?.currency ?? defaultCurrency)
-                                postings.append(added)
-                                focus = .account(added.id)
-                            } label: {
-                                Label("Add posting", systemImage: "plus.circle")
-                                    .font(.subheadline.weight(.semibold)).foregroundStyle(LedgerStyle.accent)
-                                    .frame(maxWidth: .infinity, minHeight: 43, alignment: .leading)
-                                    .padding(.horizontal, 12).contentShape(Rectangle())
-                            }
-                            .buttonStyle(LedgerPress())
-                        }
-                        .ledgerPanel()
-                        balanceStrip(status)
+                    VStack(alignment: .leading, spacing: 14) {
+                        headerSection
+                        postingsSection(status: status, fill: fill)
                         if let error {
-                            Label(error, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(LedgerStyle.clay)
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.circle.fill").font(.caption)
+                                Text(error).font(.footnote)
+                            }
+                            .foregroundStyle(LedgerStyle.clay)
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LedgerStyle.peach, in: RoundedRectangle(cornerRadius: 8))
                         }
                         destination
                     }
-                    .padding(LedgerStyle.margin).frame(maxWidth: 620).frame(maxWidth: .infinity)
+                    .padding(LedgerStyle.margin)
+                    .frame(maxWidth: 620)
+                    .frame(maxWidth: .infinity)
                 }
                 .onChange(of: focus) { _, field in
                     if let field, field != .payee {
@@ -119,54 +109,150 @@ struct TransactionForm: View {
         .interactiveDismissDisabled(saving)
     }
 
-    private var header: some View {
+    private var headerSection: some View {
         VStack(spacing: 0) {
-            DatePicker("Date", selection: $date, displayedComponents: .date)
-                .padding(.horizontal, 12).frame(minHeight: 43)
-            LedgerRule().padding(.horizontal, 12)
-            TextField("Payee", text: $payee).focused($focus, equals: .payee)
-                .autocorrectionDisabled()
-                .submitLabel(.next).onSubmit { focus = .memo }
-                .padding(.horizontal, 12).frame(minHeight: 44)
+            HStack(spacing: 10) {
+                fieldLabel("Date")
+                Spacer(minLength: 0)
+                DatePicker("Date", selection: $date, displayedComponents: .date)
+                    .labelsHidden()
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+
+            LedgerRule().padding(.leading, 12)
+
+            HStack(spacing: 10) {
+                fieldLabel("Payee")
+                TextField("Optional", text: $payee)
+                    .font(.subheadline)
+                    .focused($focus, equals: .payee)
+                    .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .onSubmit { focus = .memo }
+                if focus == .payee && !payee.isEmpty {
+                    Button { payee = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(LedgerStyle.faint)
+                            .frame(width: 28, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(LedgerPress())
+                    .accessibilityLabel("Clear payee")
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+
             if focus == .payee {
                 let matches = suggestions.payeeMatches(payee).filter { $0 != payee }
-                suggestionList(matches, title: hasQuery(payee) ? "Matching payees" : "Recent payees") { name in
+                suggestionRows(matches, title: hasQuery(payee) ? "Matching payees" : "Recent payees") { name in
                     payee = name
                     focus = .memo
                 }
-                .padding(.horizontal, 12)
             }
-            LedgerRule().padding(.horizontal, 12)
-            TextField("Memo", text: $memo).focused($focus, equals: .memo)
-                .submitLabel(.next).onSubmit { focusPosting(at: postings.startIndex) }
-                .padding(.horizontal, 12).frame(minHeight: 44)
-                .id(Field.memo)
+
+            LedgerRule().padding(.leading, 12)
+
+            HStack(spacing: 10) {
+                fieldLabel("Memo")
+                TextField("Narration", text: $memo)
+                    .font(.subheadline)
+                    .focused($focus, equals: .memo)
+                    .submitLabel(.next)
+                    .onSubmit { focusPosting(at: postings.startIndex) }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .id(Field.memo)
         }
-        .font(.subheadline).ledgerPanel()
+        .ledgerPanel(radius: 10)
+    }
+
+    private func fieldLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(LedgerStyle.muted)
+            .frame(width: 48, alignment: .leading)
+    }
+
+    private func postingsSection(status: LedgerDraft.Status, fill: (id: UUID, amount: Decimal)?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("POSTINGS")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(LedgerStyle.muted)
+                Spacer(minLength: 4)
+                balanceBadge(status)
+            }
+            .padding(.horizontal, 2)
+
+            VStack(spacing: 0) {
+                ForEach(postings) { posting in
+                    if posting.id != postings.first?.id { LedgerRule() }
+                    postingRow(postingBinding(for: posting), remainder: fill?.id == posting.id ? fill?.amount : nil)
+                }
+                LedgerRule()
+                Button {
+                    let added = LedgerDraftPosting(currency: postings.last?.currency ?? defaultCurrency)
+                    postings.append(added)
+                    focus = .account(added.id)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus").font(.caption.weight(.semibold))
+                        Text("Add posting").font(.footnote.weight(.medium))
+                    }
+                    .foregroundStyle(LedgerStyle.accent)
+                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(LedgerPress())
+            }
+            .ledgerPanel(radius: 10)
+        }
     }
 
     private func postingRow(_ posting: Binding<LedgerDraftPosting>, remainder: Decimal?) -> some View {
         let id = posting.wrappedValue.id
         let account = posting.wrappedValue.account
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Image(systemName: openAccount(account) == nil ? "magnifyingglass" : "checkmark.circle")
-                    .font(.footnote).foregroundStyle(LedgerStyle.accent).accessibilityHidden(true)
-                TextField("Search accounts", text: accountInput(posting))
-                    .font(.subheadline).ledgerCodeInput()
+        let validAccount = openAccount(account) != nil
+        let negative = posting.wrappedValue.negative
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(verbatim: negative ? "↓" : "↑")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(negative ? LedgerStyle.clay : LedgerStyle.positive)
+                    .frame(width: 12, alignment: .center)
+                    .accessibilityHidden(true)
+
+                TextField("Account", text: accountInput(posting))
+                    .font(.footnote.weight(validAccount ? .medium : .regular))
+                    .foregroundStyle(LedgerStyle.ink)
+                    .ledgerCodeInput()
                     .focused($focus, equals: .account(id))
-                    .submitLabel(.next).onSubmit { submitAccount(id) }
+                    .submitLabel(.next)
+                    .onSubmit { submitAccount(id) }
                     .accessibilityLabel("Posting account")
+
                 if focus == .account(id), account != nil || !(accountQueries[id] ?? "").isEmpty {
                     Button {
                         accountQueries[id] = nil
                         posting.account.wrappedValue = nil
                     } label: {
-                        Image(systemName: "xmark.circle.fill").font(.footnote).foregroundStyle(LedgerStyle.muted)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(LedgerStyle.faint)
+                            .frame(width: 28, height: 34)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(LedgerPress()).accessibilityLabel("Clear account search")
+                    .buttonStyle(LedgerPress())
+                    .accessibilityLabel("Clear account search")
                 }
+
                 Menu {
                     if expandedAnnotations.contains(id) {
                         Button("Remove Price or Cost", role: .destructive) {
@@ -184,70 +270,96 @@ struct TransactionForm: View {
                         Button("Remove Posting", role: .destructive) { removePosting(id) }
                     }
                 } label: {
-                    Image(systemName: "ellipsis").font(.footnote.weight(.semibold)).foregroundStyle(LedgerStyle.muted)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(LedgerStyle.faint)
+                        .frame(width: 28, height: 34)
+                        .contentShape(Rectangle().inset(by: -6))
                 }
                 .accessibilityLabel("Posting options")
             }
-            .frame(minHeight: 44)
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            .frame(minHeight: 36)
             .id(Field.account(id))
-            if focus == .account(id), openAccount(account) == nil {
+
+            if focus == .account(id), !validAccount {
                 let query = accountQueries[id] ?? account ?? ""
                 let matches = suggestions.accountMatches(query, on: date)
                 if matches.isEmpty {
                     Text(hasQuery(query) ? "No matching accounts for this date" : "No open accounts for this date")
-                        .font(.footnote).foregroundStyle(LedgerStyle.muted)
-                        .padding(.vertical, 8)
+                        .font(.caption)
+                        .foregroundStyle(LedgerStyle.muted)
+                        .padding(.horizontal, 30)
+                        .padding(.vertical, 6)
                 } else {
-                    suggestionList(matches, title: hasQuery(query) ? "Matching accounts" : "Suggested accounts",
+                    suggestionRows(matches, title: hasQuery(query) ? "Matching accounts" : "Suggested accounts",
                                    firstOnReturn: hasQuery(query)) { selectAccount($0, for: id) }
                 }
             }
-            HStack(spacing: 6) {
+
+            HStack(spacing: 8) {
                 Button {
                     posting.negative.wrappedValue.toggle()
                 } label: {
-                    let negative = posting.negative.wrappedValue
-                    Image(systemName: negative ? "minus" : "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(negative ? LedgerStyle.clay : LedgerStyle.accent)
-                        .frame(width: 31, height: 31)
-                        .background(negative ? LedgerStyle.peach : LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 7))
-                        .frame(width: 41, height: 36).contentShape(Rectangle())
+                    Text(verbatim: negative ? "−" : "+")
+                        .font(.subheadline.weight(.semibold).monospaced())
+                        .foregroundStyle(negative ? LedgerStyle.clay : LedgerStyle.positive)
+                        .frame(width: 30, height: 26)
+                        .background(negative ? LedgerStyle.peach : LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle().inset(by: -6))
                 }
                 .buttonStyle(LedgerPress())
-                .accessibilityLabel(posting.negative.wrappedValue ? "Negative amount" : "Positive amount")
+                .accessibilityLabel(negative ? "Negative amount" : "Positive amount")
                 .accessibilityHint("Switch sign")
+
                 TextField("0.00", text: posting.quantity)
-                    .font(.subheadline.monospacedDigit()).focused($focus, equals: .amount(id))
-                    .ledgerDecimalInput().accessibilityLabel("Posting amount")
-                    .submitLabel(amountContinues(id) ? .next : .done).onSubmit { advanceAfterAmount(id) }
+                    .font(.subheadline.weight(.medium).monospacedDigit())
+                    .focused($focus, equals: .amount(id))
+                    .ledgerDecimalInput()
+                    .accessibilityLabel("Posting amount")
+                    .submitLabel(amountContinues(id) ? .next : .done)
+                    .onSubmit { advanceAfterAmount(id) }
                     .onChange(of: posting.quantity.wrappedValue) { _, new in
                         if let sign = new.first, ["-", "−", "+"].contains(sign) {
                             posting.negative.wrappedValue = sign != "+"
                             posting.quantity.wrappedValue = String(new.dropFirst())
                         }
                     }
+
                 currencyPicker(posting.currency, for: account)
             }
-            .padding(.horizontal, 4)
-            .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 9))
+            .padding(.leading, 30)
+            .padding(.trailing, 12)
+            .padding(.bottom, remainder != nil || expandedAnnotations.contains(id) ? 6 : 9)
+            .padding(.top, 2)
             .id(Field.amount(id))
-            if let remainder { fillButton(remainder, for: posting) }
+
+            if let remainder {
+                fillButton(remainder, for: posting)
+                    .padding(.leading, 30)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, expandedAnnotations.contains(id) ? 6 : 9)
+            }
+
             if expandedAnnotations.contains(id) {
                 TextField("@ price or {cost}", text: posting.annotation)
-                    .font(.footnote.monospaced()).focused($focus, equals: .annotation(id))
-                    .ledgerCodeInput().accessibilityLabel("Beancount price or lot cost")
-                    .submitLabel(postings.last?.id == id ? .done : .next).onSubmit { advancePastPosting(id) }
-                    .frame(minHeight: 44)
+                    .font(.system(.caption, design: .monospaced))
+                    .focused($focus, equals: .annotation(id))
+                    .ledgerCodeInput()
+                    .accessibilityLabel("Beancount price or lot cost")
+                    .submitLabel(postings.last?.id == id ? .done : .next)
+                    .onSubmit { advancePastPosting(id) }
+                    .padding(.leading, 30)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 9)
+                    .frame(minHeight: 30)
                     .id(Field.annotation(id))
             }
         }
-        .padding(.horizontal, 12).padding(.bottom, 9).padding(.top, 2)
     }
 
     private func postingBinding(for posting: LedgerDraftPosting) -> Binding<LedgerDraftPosting> {
-        // Keep live text-field bindings keyed by posting identity as the array changes.
         Binding {
             postings.first(where: { $0.id == posting.id }) ?? posting
         } set: { value in
@@ -262,7 +374,6 @@ struct TransactionForm: View {
         } set: { text in
             guard text != posting.account.wrappedValue else { return }
             accountQueries[id] = text
-            // A query isn't a valid selection, even if focus moves elsewhere.
             if posting.account.wrappedValue != nil { posting.account.wrappedValue = nil }
         }
     }
@@ -318,52 +429,84 @@ struct TransactionForm: View {
         text.contains { !$0.isWhitespace }
     }
 
-    @ViewBuilder private func suggestionList(_ names: [String], title: String, firstOnReturn: Bool = false,
+    @ViewBuilder private func suggestionRows(_ names: [String], title: String, firstOnReturn: Bool = false,
                                              choose: @escaping (String) -> Void) -> some View {
         if !names.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(LedgerStyle.muted)
-                    .padding(.top, 8).padding(.bottom, 2).padding(.horizontal, 10)
+                LedgerRule(opacity: 0.7)
+                Text(title.uppercased())
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(LedgerStyle.faint)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 7)
+                    .padding(.bottom, 3)
                     .accessibilityAddTraits(.isHeader)
                 ForEach(names, id: \.self) { name in
                     Button { choose(name) } label: {
                         HStack(spacing: 8) {
-                            LedgerAccountPath(path: name).font(.footnote.weight(.medium)).multilineTextAlignment(.leading)
+                            LedgerAccountPath(path: name)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(LedgerStyle.accent)
+                                .multilineTextAlignment(.leading)
                             Spacer(minLength: 0)
                             if firstOnReturn && name == names.first {
-                                Image(systemName: "return").font(.caption).foregroundStyle(LedgerStyle.muted)
+                                Image(systemName: "return")
+                                    .font(.caption2)
+                                    .foregroundStyle(LedgerStyle.faint)
                                     .accessibilityHidden(true)
                             }
                         }
-                        .padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(LedgerPress())
+                    if name != names.last {
+                        LedgerRule(opacity: 0.5).padding(.leading, 12)
+                    }
                 }
             }
-            .foregroundStyle(LedgerStyle.accent)
-            .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 9))
-            .padding(.bottom, 5)
+            .background(LedgerStyle.background.opacity(0.55))
         }
     }
 
     #if os(iOS)
     @ViewBuilder private var keyboardBar: some View {
         if let focus {
-            HStack {
+            HStack(spacing: 12) {
                 Button {
                     self.focus = nil
                 } label: {
                     Image(systemName: "keyboard.chevron.compact.down")
-                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        .frame(minWidth: 44, minHeight: 40).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Hide keyboard")
+
                 Spacer()
+
                 if case .amount(let id) = focus {
+                    if let index = postings.firstIndex(where: { $0.id == id }) {
+                        Button {
+                            postings[index].negative.toggle()
+                        } label: {
+                            Text(verbatim: postings[index].negative ? "− / +" : "+ / −")
+                                .font(.footnote.weight(.medium).monospaced())
+                                .foregroundStyle(LedgerStyle.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                                .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .accessibilityLabel("Toggle sign")
+                    }
                     Button(amountContinues(id) ? "Next" : "Done") { advanceAfterAmount(id) }
-                        .fontWeight(.semibold).padding(.horizontal, 12).frame(minHeight: 44)
+                        .fontWeight(.semibold)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 40)
                 }
             }
-            .font(.subheadline).foregroundStyle(LedgerStyle.accent)
+            .font(.subheadline)
+            .foregroundStyle(LedgerStyle.accent)
             .buttonStyle(LedgerPress())
             .padding(.horizontal, LedgerStyle.margin)
             .background(.bar)
@@ -378,14 +521,16 @@ struct TransactionForm: View {
             posting.quantity.wrappedValue = abs(remainder).description.replacingOccurrences(of: ".", with: decimalSeparator)
             advancePastPosting(posting.wrappedValue.id)
         } label: {
-            HStack {
-                Label("Fill remainder", systemImage: "equal.circle").font(.footnote.weight(.semibold))
-                Spacer()
-                LedgerAmountText(amount: .init(number: remainder, currency: posting.currency.wrappedValue), signed: true, tint: LedgerStyle.accent)
+            HStack(spacing: 6) {
+                Image(systemName: "equal").font(.caption2.weight(.bold))
+                Text("Fill").font(.caption.weight(.semibold))
+                LedgerAmountText(amount: .init(number: remainder, currency: posting.currency.wrappedValue),
+                                 signed: true, tint: LedgerStyle.accent, font: .caption.weight(.semibold))
             }
-            .foregroundStyle(LedgerStyle.accent).padding(.horizontal, 10).frame(minHeight: 44)
-            .background(LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 9))
-            .contentShape(Rectangle())
+            .foregroundStyle(LedgerStyle.accent)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(LedgerStyle.accentTint, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle().inset(by: -4))
         }
         .buttonStyle(LedgerPress())
     }
@@ -398,41 +543,56 @@ struct TransactionForm: View {
                 ForEach(choices, id: \.self) { Text(verbatim: $0).tag($0) }
             }
         } label: {
-            HStack(spacing: 5) {
-                Text(verbatim: selection.wrappedValue).font(.footnote.monospaced().weight(.medium))
-                if choices.count > 1 { Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)) }
+            HStack(spacing: 4) {
+                Text(verbatim: selection.wrappedValue)
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                if choices.count > 1 {
+                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(LedgerStyle.faint)
+                }
             }
-            .foregroundStyle(LedgerStyle.ink).padding(.horizontal, 8).frame(minHeight: 37)
+            .foregroundStyle(LedgerStyle.ink)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle().inset(by: -4))
         }
         .disabled(choices.count <= 1)
         .accessibilityLabel("Posting currency: \(selection.wrappedValue)")
     }
 
-    @ViewBuilder private func balanceStrip(_ status: LedgerDraft.Status) -> some View {
+    @ViewBuilder private func balanceBadge(_ status: LedgerDraft.Status) -> some View {
         switch status {
         case .incomplete:
             EmptyView()
         case .invalid:
-            statusLabel("Check posting amount or annotation", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
+            badgeLabel("Check amount", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
         case .balanced, .needsBooking:
             if !accountsValid {
-                statusLabel("Check account, date, or currency", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
+                badgeLabel("Check accounts", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
             } else if status == .balanced {
-                statusLabel("Balanced", icon: "checkmark.circle", tint: LedgerStyle.accent)
+                badgeLabel("Balanced", icon: "checkmark", tint: LedgerStyle.positive)
             } else {
-                statusLabel("Lots checked on save", icon: "equal.circle", tint: LedgerStyle.muted)
+                badgeLabel("Lots checked on save", icon: "equal.circle", tint: LedgerStyle.muted)
             }
         case .unbalanced(let totals):
-            HStack(alignment: .top, spacing: 8) {
-                statusLabel("Unbalanced", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
-                Spacer(minLength: 0)
-                LedgerAmounts(totals: totals, preferred: defaultCurrency, showCode: true, signed: true)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text("Off by")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(LedgerStyle.clay)
+                if let first = totals.amounts(preferred: defaultCurrency).first {
+                    LedgerAmountText(amount: first, showCode: true, signed: true, tint: LedgerStyle.clay, quiet: true)
+                }
             }
         }
     }
 
-    private func statusLabel(_ title: String, icon: String, tint: Color) -> some View {
-        Label(title, systemImage: icon).font(.footnote.weight(.medium)).foregroundStyle(tint)
+    private func badgeLabel(_ title: String, icon: String, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).font(.caption2.weight(.semibold))
+            Text(title).font(.caption2.weight(.medium))
+        }
+        .foregroundStyle(tint)
     }
 
     private var destination: some View {
@@ -442,12 +602,18 @@ struct TransactionForm: View {
                 Menu {
                     Picker("Save to", selection: $file) { ForEach(document.files, id: \.self) { Text(verbatim: $0).tag($0) } }
                 } label: {
-                    HStack(spacing: 5) { Text(verbatim: file); Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)) }
+                    HStack(spacing: 4) {
+                        Text(verbatim: file)
+                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                    }
                 }
                 .accessibilityLabel("Save to \(file)")
-            } else { Text(sample ? "Sample ledger" : file) }
+            } else {
+                Text(verbatim: sample ? "Sample ledger" : file)
+            }
         }
-        .font(.caption2.monospaced()).foregroundStyle(LedgerStyle.muted)
+        .font(.system(.caption2, design: .monospaced))
+        .foregroundStyle(LedgerStyle.faint)
         .padding(.leading, 2)
     }
 
