@@ -92,6 +92,7 @@ private struct PostingLine: View {
 
 struct TransactionSheet: View {
     let transaction: LedgerTransaction
+    var canWrite: Bool
     let save: (LedgerFiles.Change) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -119,9 +120,9 @@ struct TransactionSheet: View {
                 if let source = transaction.source {
                     ToolbarItem(placement: .confirmationAction) {
                         if saving { ProgressView() }
-                        else if editing { Button("Save") { submit(source) }.fontWeight(.semibold).disabled(raw == source.text) }
+                        else if editing { Button("Save") { submit(source) }.fontWeight(.semibold).disabled(raw == source.text || !canWrite) }
                         else {
-                            Button("Edit") { raw = source.text; editing = true }.fontWeight(.semibold)
+                            Button("Edit") { raw = source.text; editing = true }.fontWeight(.semibold).disabled(!canWrite)
                         }
                     }
                 }

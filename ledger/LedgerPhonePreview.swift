@@ -9,7 +9,7 @@ struct LedgerPhonePreview: View {
             let width: CGFloat = 402
             let height: CGFloat = 874
             let scale = min(1, proxy.size.width / width, proxy.size.height / height)
-            ContentView(tab: tab, restoreFolder: false)
+            ContentView(tab: tab, previewSample: true)
                 .safeAreaPadding(.top, 62)
                 .safeAreaPadding(.bottom, 34)
                 .frame(width: width, height: height)

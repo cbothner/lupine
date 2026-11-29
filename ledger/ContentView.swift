@@ -23,7 +23,8 @@ struct ContentView: View {
         }
     }
 
-    private struct Request: Hashable {
+    private struct Request: Hashable, Sendable {
+        var sourceID: Int
         var revision: Int
         var period: LedgerPeriod
         var mode: LedgerValueMode
@@ -46,24 +47,34 @@ struct ContentView: View {
     @State private var acbOverride: Set<String>?
     @State private var sheet: Sheet?
     @State private var pickingFolder = false
-    @State private var snapshot: (Request, LedgerReport)?
+    @State private var snapshot: (request: Request, report: LedgerReport)?
+    @State private var reportJob: Task<LedgerReport?, Never>?
+    @State private var initializedSource: Int?
+    @State private var journalAnchor: Date?
 
-    private let restoreFolder: Bool
+    private let previewSample: Bool
 
-    init(tab: Tab = .income, restoreFolder: Bool = true) {
+    init(tab: Tab = .income, previewSample: Bool = false) {
         _tab = State(initialValue: tab)
-        self.restoreFolder = restoreFolder
+        self.previewSample = previewSample
     }
 
     private var period: LedgerPeriod {
-        range.period(today: range == .all ? max(today, store.document.transactions.last?.date ?? today) : today, custom: custom)
+        range.period(today: range == .all ? max(today, store.document?.transactions.last?.date ?? today) : today, custom: custom)
     }
 
-    private var acbRoots: Set<String> { acbOverride ?? store.document.acb.accountRoots }
+    private var acbRoots: Set<String> { acbOverride ?? store.document?.acb.accountRoots ?? [] }
     private var acbKey: String? { store.folder.map { "ledger.acb-accounts:" + $0.standardizedFileURL.path } }
 
     private var request: Request {
-        .init(revision: store.revision, period: period, mode: mode, account: account, basis: gainBasis, acbRoots: acbRoots)
+        .init(sourceID: store.sourceID, revision: store.revision, period: period, mode: mode, account: account, basis: gainBasis, acbRoots: acbRoots)
+    }
+
+    private var presented: (request: Request, report: LedgerReport)? {
+        guard snapshot?.request.sourceID == store.sourceID else { return nil }
+        // A different account is a new Journal query, not a refresh of the visible one.
+        if tab == .journal && snapshot?.request.account != account { return nil }
+        return snapshot
     }
 
     var body: some View {
@@ -71,26 +82,33 @@ struct ContentView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header.padding(.bottom, 12)
-                if snapshot?.0 == request, let report = snapshot?.1 { page(report) }
-                else {
-                    ProgressView().tint(LedgerStyle.accent)
-                        .frame(maxWidth: .infinity, minHeight: 190)
-                        .accessibilityLabel("Calculating ledger")
-                }
+                if let presented { page(presented.report, request: presented.request) }
+                else { openingPanel }
             }
+            .scrollTargetLayout()
             .padding(.horizontal, LedgerStyle.margin)
             .padding(.bottom, 12)
         }
         .scrollIndicators(.hidden)
         .refreshable { await store.refresh() }
-        .id(tab.rawValue + (tab == .journal ? account ?? "" : ""))
+        .scrollPosition(id: $journalAnchor, anchor: .top)
+        .id("\(store.sourceID):" + tab.rawValue + (tab == .journal ? account ?? "" : ""))
         .frame(maxWidth: 640)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom, spacing: 0) { tabs }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            tabs.overlay(alignment: .top) {
+                if presented != nil {
+                    reportStatus
+                        .padding(.horizontal, LedgerStyle.margin)
+                        .padding(.bottom, 8)
+                        .alignmentGuide(.top) { $0[.bottom] }
+                }
+            }
+        }
         .background(LedgerStyle.background.ignoresSafeArea())
         .foregroundStyle(LedgerStyle.ink)
         .tint(LedgerStyle.accent)
-        .environment(\.ledgerFormat, store.document.presentation.format)
+        .environment(\.ledgerFormat, presented?.report.format ?? .standard)
         .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let folder): Task { await store.connect(folder) }
@@ -101,15 +119,30 @@ struct ContentView: View {
         .alert("Ledger", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
             Button("OK", role: .cancel) { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "") }
-        .task { if restoreFolder { await store.restore() } }
+        .task {
+            if previewSample { await store.exploreSample() }
+            else { await store.restore() }
+        }
         .task(id: request) {
-            let document = store.document
-            let job = Task.detached(priority: .userInitiated) {
-                LedgerReports.make(document: document, period: request.period, mode: request.mode, filter: request.account,
-                                   gainBasis: request.basis, acbRoots: request.acbRoots)
+            let previous = reportJob
+            previous?.cancel()
+            guard let document = store.document else { return }
+            // Await the canceled predecessor before CPU work, even if it is still unwinding.
+            let job = Task.detached(priority: .userInitiated) { () -> LedgerReport? in
+                _ = await previous?.value
+                guard !Task.isCancelled else { return nil }
+                return LedgerReports.make(document: document, period: request.period, mode: request.mode, filter: request.account,
+                                          gainBasis: request.basis, acbRoots: request.acbRoots)
             }
+            reportJob = job
             let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
-            if !Task.isCancelled { snapshot = (request, report) }
+            guard !Task.isCancelled, self.request == request, let report else { return }
+            if tab == .journal {
+                if let fallback = LedgerJournalAnchor.fallback(for: journalAnchor, surviving: report.journal.map(\.date)) {
+                    journalAnchor = fallback
+                } else if report.journal.isEmpty { journalAnchor = nil }
+            }
+            snapshot = (request, report)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -117,16 +150,109 @@ struct ContentView: View {
                 Task { await store.refresh() }
             }
         }
-        .onChange(of: store.folder) { _, folder in
+        .onChange(of: store.sourceID) { _, _ in
             account = nil
             disclosure.removeAll()
             chartCurrency = nil
+            journalAnchor = nil
             gainBasis = .lots
-            acbOverride = acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) }
-            if folder != nil && range == .month && !store.document.transactions.isEmpty && !store.document.transactions.contains(where: { period.includes($0.date) }) {
-                range = .all
+            acbOverride = nil
+            sheet = nil
+            initializeSource()
+        }
+        .onChange(of: store.revision) { _, _ in initializeSource() }
+        .onChange(of: tab) { _, _ in journalAnchor = nil }
+        .onChange(of: account) { _, _ in journalAnchor = nil }
+    }
+
+    private func initializeSource() {
+        guard let document = store.document, initializedSource != store.sourceID else { return }
+        initializedSource = store.sourceID
+        acbOverride = acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) }
+        if store.folder != nil && range == .month && !document.transactions.isEmpty && !document.transactions.contains(where: { period.includes($0.date) }) {
+            range = .all
+        }
+    }
+
+    private var sourceLabel: String {
+        if store.isSample { return "Sample ledger" }
+        if let document = store.document { return document.root }
+        return "No ledger open"
+    }
+
+    @ViewBuilder private var openingPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch store.state {
+            case .starting, .opening:
+                loadingLabel("Opening ledger…")
+            case .ready, .stale:
+                loadingLabel("Preparing report…")
+            case .empty:
+                Text("No ledger open").font(.headline)
+                Text("Choose your ledger folder in Files.")
+                    .font(.subheadline).foregroundStyle(LedgerStyle.muted)
+                Button { pickingFolder = true } label: {
+                    Text("Open ledger folder").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                }
+                Button { Task { await store.exploreSample() } } label: {
+                    Text("Explore sample").font(.subheadline).frame(minHeight: 44)
+                }
+            case .failed(let message):
+                Text("Couldn’t open ledger").font(.headline)
+                Text(message).font(.subheadline).foregroundStyle(LedgerStyle.muted)
+                HStack(spacing: 20) {
+                    Button { Task { await store.retry() } } label: {
+                        Text("Retry").frame(minWidth: 44, minHeight: 44)
+                    }
+                    Button { pickingFolder = true } label: {
+                        Text("Choose Folder").frame(minHeight: 44)
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .ledgerPanel()
+    }
+
+    private func loadingLabel(_ title: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView().tint(LedgerStyle.accent).accessibilityHidden(true)
+            Text(title).font(.subheadline).foregroundStyle(LedgerStyle.muted)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var reportStatus: some View {
+        if case .stale(let message) = store.state {
+            statusPanel("Couldn’t reload ledger. Showing the last loaded report. Changes are unavailable.\n" + message,
+                        busy: store.isBusy, retry: true)
+        } else if store.isBusy {
+            statusPanel("Updating ledger… Showing the last loaded report.", busy: true)
+        } else if presented?.request != request {
+            statusPanel("Preparing report…", busy: true)
+        }
+    }
+
+    private func statusPanel(_ message: String, busy: Bool, retry: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            if busy { ProgressView().tint(LedgerStyle.accent).accessibilityHidden(true) }
+            Text(message).font(.footnote).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if retry {
+                Button { Task { await store.retry() } } label: {
+                    Text("Retry").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(store.isBusy)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: 604)
+        .ledgerPanel(radius: 12)
+        .accessibilityElement(children: .contain)
     }
 
     private var header: some View {
@@ -134,16 +260,16 @@ struct ContentView: View {
             HStack(spacing: 9) {
                 sourceMenu
                 Spacer(minLength: 5)
-                if !store.document.notices.isEmpty {
+                if let document = store.document, !document.notices.isEmpty {
                     Button { sheet = .notices } label: {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 14, weight: .medium)).foregroundStyle(LedgerStyle.clay)
                             .frame(width: 35, height: 38)
                     }
                     .buttonStyle(LedgerPress())
-                    .accessibilityLabel("Ledger notices: \(store.document.notices.count)")
+                    .accessibilityLabel("Ledger notices: \(document.notices.count)")
                 }
-                if store.isSample {
+                if store.isSample && store.document != nil {
                     Button { pickingFolder = true } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "folder").font(.system(size: 13, weight: .medium))
@@ -165,11 +291,13 @@ struct ContentView: View {
                 .tracking(-0.95)
                 .lineLimit(1).minimumScaleFactor(0.64)
                 .accessibilityAddTraits(.isHeader)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { periodMenu; valuation }
-                VStack(alignment: .leading, spacing: 6) { periodMenu; valuation }
+            if store.document != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { periodMenu; valuation }
+                    VStack(alignment: .leading, spacing: 6) { periodMenu; valuation }
+                }
+                if tab == .journal, let account { accountChip(account) }
             }
-            if tab == .journal, let account { accountChip(account) }
         }
         .padding(.top, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -178,11 +306,11 @@ struct ContentView: View {
     private var sourceMenu: some View {
         Menu {
             Button { pickingFolder = true } label: { Label("Open Folder…", systemImage: "folder") }
-            if !store.isSample {
+            if store.folder != nil {
                 Button { Task { await store.refresh() } } label: { Label("Reload", systemImage: "arrow.clockwise") }
                 Button { store.disconnect() } label: { Label("Close Ledger", systemImage: "xmark") }
             }
-            if !store.document.notices.isEmpty {
+            if let document = store.document, !document.notices.isEmpty {
                 Button { sheet = .notices } label: { Label("Ledger Notices", systemImage: "exclamationmark.triangle") }
             }
         } label: {
@@ -193,14 +321,13 @@ struct ContentView: View {
                         Text("Ledger").font(.subheadline.weight(.semibold)).foregroundStyle(LedgerStyle.ink)
                         Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(LedgerStyle.faint)
                     }
-                    Text(store.isSample ? "Sample ledger" : store.document.root)
+                    Text(sourceLabel)
                         .font(.caption2).foregroundStyle(LedgerStyle.muted).lineLimit(1)
                 }
-                if store.isBusy { ProgressView().controlSize(.mini) }
             }
             .frame(minHeight: 44).contentShape(Rectangle())
         }
-        .accessibilityLabel(store.isSample ? "Sample ledger" : store.document.root)
+        .accessibilityLabel(sourceLabel)
         .accessibilityHint("Ledger files and settings")
         .disabled(store.isBusy)
     }
@@ -210,7 +337,7 @@ struct ContentView: View {
             ForEach(LedgerRange.allCases) { value in
                 Button {
                     if value == .custom {
-                        if range != .custom { custom = .init(start: period.start ?? store.document.transactions.first?.date, end: period.end) }
+                        if range != .custom { custom = .init(start: period.start ?? store.document?.transactions.first?.date, end: period.end) }
                         sheet = .dates
                     } else { range = value }
                 } label: {
@@ -234,7 +361,7 @@ struct ContentView: View {
             }
             if mode == .market {
                 Section("Gain basis") {
-                    let lots = "Lots (\(store.document.booking.method))"
+                    let lots = store.document.map { "Lots (\($0.booking.method))" } ?? "Lots"
                     Button { gainBasis = .lots } label: {
                         if gainBasis == .lots { Label(lots, systemImage: "checkmark") } else { Text(lots) }
                     }
@@ -279,20 +406,20 @@ struct ContentView: View {
         .accessibilityLabel("Clear account filter: \(LedgerAccountNames.breadcrumb(path))")
     }
 
-    @ViewBuilder private func page(_ report: LedgerReport) -> some View {
+    @ViewBuilder private func page(_ report: LedgerReport, request: Request) -> some View {
         if tab == .journal {
             if report.journal.isEmpty {
                 ContentUnavailableView("No transactions", systemImage: "text.alignleft")
                     .foregroundStyle(LedgerStyle.muted).padding(.top, 34)
             }
             ForEach(report.journal) { day in
-                JournalDayView(day: day, showYear: !LedgerDates.calendar.isDate(day.date, equalTo: today, toGranularity: .year), filter: account) {
+                JournalDayView(day: day, showYear: !LedgerDates.calendar.isDate(day.date, equalTo: today, toGranularity: .year), filter: request.account) {
                     sheet = .transaction($0)
                 }
                 .padding(.bottom, 12)
             }
         } else {
-            ReportCard(report: report, balance: tab == .balance, period: period, mode: mode, selectedCurrency: $chartCurrency)
+            ReportCard(report: report, balance: tab == .balance, period: request.period, mode: request.mode, selectedCurrency: $chartCurrency)
                 .padding(.bottom, 10)
             ForEach(tab.categories, id: \.self) { category in
                 if let root = report.sections[category] {
@@ -335,7 +462,7 @@ struct ContentView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(LedgerPress())
-            .disabled(store.isBusy)
+            .disabled(!store.canWrite || store.isBusy)
             .accessibilityLabel("Add transaction")
         }
         .padding(.horizontal, LedgerStyle.margin)
@@ -349,19 +476,54 @@ struct ContentView: View {
     @ViewBuilder private func sheetView(_ sheet: Sheet) -> some View {
         switch sheet {
         case .add:
-            TransactionForm(document: store.document, sample: store.isSample, account: tab == .journal ? account : nil, save: store.save)
-        case .transaction(let tx): TransactionSheet(transaction: tx, save: store.save)
+            if let document = store.document {
+                let sourceID = store.sourceID
+                TransactionForm(document: document, sample: store.isSample, account: tab == .journal ? account : nil) {
+                    try await save($0, sourceID: sourceID)
+                }
+                .safeAreaInset(edge: .bottom) { writeStatus }
+            }
+        case .transaction(let tx):
+            let sourceID = store.sourceID
+            TransactionSheet(transaction: tx, canWrite: store.canWrite && !store.isBusy) {
+                try await save($0, sourceID: sourceID)
+            }
+            .safeAreaInset(edge: .bottom) { writeStatus }
         case .dates:
             DateRangeSheet(initial: custom) { value in custom = value; range = .custom }
         case .notices:
-            LedgerNoticesView(notices: store.document.notices)
+            LedgerNoticesView(notices: store.document?.notices ?? [])
         case .acbAccounts:
-            ACBAccountsSheet(document: store.document, initial: acbRoots.isEmpty ? LedgerACB.suggestedAccounts(in: store.document) : acbRoots) { selected in
-                acbOverride = selected
-                gainBasis = .acb
-                if let acbKey { UserDefaults.standard.set(selected.sorted(), forKey: acbKey) }
+            if let document = store.document {
+                ACBAccountsSheet(document: document, initial: acbRoots.isEmpty ? LedgerACB.suggestedAccounts(in: document) : acbRoots) { selected in
+                    acbOverride = selected
+                    gainBasis = .acb
+                    if let acbKey { UserDefaults.standard.set(selected.sorted(), forKey: acbKey) }
+                }
             }
         }
+    }
+
+    @ViewBuilder private var writeStatus: some View {
+        if case .stale = store.state {
+            HStack(alignment: .top, spacing: 10) {
+                Text("Changes are unavailable until the ledger reloads successfully. Your draft is kept open.")
+                    .font(.footnote).foregroundStyle(LedgerStyle.clay)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button { Task { await store.retry() } } label: {
+                    Text("Retry").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(store.isBusy)
+            }
+            .padding(LedgerStyle.margin).background(LedgerStyle.surface)
+        }
+    }
+
+    private func save(_ change: LedgerFiles.Change, sourceID: Int) async throws {
+        guard sourceID == store.sourceID, store.canWrite, !store.isBusy else {
+            throw LedgerFileError("The ledger is unavailable for changes. Retry loading it, then save your draft again.")
+        }
+        try await store.save(change)
     }
 }
 
