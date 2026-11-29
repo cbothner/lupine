@@ -73,6 +73,21 @@ struct LedgerReport: Sendable {
 
     var netWorth: LedgerTotals { points.last?.netWorth ?? LedgerTotals() }
 
+    func account(at path: String) -> LedgerAccountRow? {
+        func find(in row: LedgerAccountRow) -> LedgerAccountRow? {
+            if row.path == path { return row }
+            guard LedgerDocument.contains(path, in: row.path) else { return nil }
+            for child in row.children {
+                if let match = find(in: child) { return match }
+            }
+            return nil
+        }
+        for section in sections.values {
+            if let match = find(in: section) { return match }
+        }
+        return nil
+    }
+
     func currencies(balance: Bool, target: String?) -> [String] {
         var codes = Set<String>()
         for category in (balance ? [.assets, .liabilities, .equity] : [.income, .expenses]) as [LedgerCategory] {
