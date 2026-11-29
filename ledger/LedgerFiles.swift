@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 struct LedgerFileError: LocalizedError, Sendable {
     let message: String
@@ -8,14 +9,36 @@ struct LedgerFileError: LocalizedError, Sendable {
     init(_ message: String) { self.message = message }
 }
 
+/// File access failures are distinct from invalid drafts and optimistic-write conflicts.
+struct LedgerAccessError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+    init(_ error: Error) { message = error.localizedDescription }
+}
+
 enum LedgerFiles {
+    struct Snapshot: Sendable {
+        let document: LedgerDocument
+        // In-memory only: content digests, not timestamps; no extra copy of private source bytes.
+        let fingerprint: [String: Data]
+    }
+
     enum Change: Sendable {
         case append(path: String, text: String)
         case replace(source: LedgerSource, text: String)
     }
 
     static func load(folder: URL) throws -> LedgerDocument {
-        try withAccess(to: folder) { try loadDocument(in: folder) }
+        try withAccess(to: folder) { try loadDocument(in: folder).document }
+    }
+
+    /// The app must not replace a complete ledger with a partial include tree.
+    /// Legacy callers keep the notice-producing reader above.
+    static func loadComplete(folder: URL, previous: Snapshot? = nil) throws -> Snapshot {
+        try withAccess(to: folder) {
+            do { return try loadDocument(in: folder, requireComplete: true, previous: previous) }
+            catch { throw LedgerAccessError(error) }
+        }
     }
 
     static func bookmark(for folder: URL) throws -> Data {
@@ -41,6 +64,15 @@ enum LedgerFiles {
 
     @discardableResult
     static func save(_ change: Change, in folder: URL, document: LedgerDocument) throws -> LedgerDocument {
+        try saveSnapshot(change, in: folder, document: document, requireComplete: false).document
+    }
+
+    static func saveComplete(_ change: Change, in folder: URL, document: LedgerDocument) throws -> Snapshot {
+        try saveSnapshot(change, in: folder, document: document, requireComplete: true)
+    }
+
+    private static func saveSnapshot(_ change: Change, in folder: URL, document: LedgerDocument,
+                                     requireComplete: Bool) throws -> Snapshot {
         try withAccess(to: folder) {
             let path: String
             let text: String
@@ -83,7 +115,8 @@ enum LedgerFiles {
             }
             // Book the candidate against the live ledger, not an isolated entry: omitted amounts
             // and lot reductions depend on the surrounding source files.
-            let candidate = try loadDocument(in: folder, override: (path, output))
+            let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+            let candidate = loaded.document
             if let issue = candidate.notices.first(where: { $0.path == path && $0.line == line }) {
                 throw LedgerFileError(issue.message.replacingOccurrences(of: "; transaction omitted", with: ""))
             }
@@ -102,17 +135,26 @@ enum LedgerFiles {
                 }
             }
             try coordinateWrite(target) { url in
-                guard inside(url, folder: folder), try Data(contentsOf: url) == snapshot else {
+                guard inside(url, folder: folder) else {
                     throw LedgerFileError("The file changed on disk. Reload the ledger and try again.")
                 }
-                try output.write(to: url, options: .atomic)
+                let current: Data
+                do { current = try Data(contentsOf: url) }
+                catch { throw LedgerAccessError(error) }
+                guard current == snapshot else {
+                    throw LedgerFileError("The file changed on disk. Reload the ledger and try again.")
+                }
+                do { try output.write(to: url, options: .atomic) }
+                catch { throw LedgerAccessError(error) }
             }
-            return candidate
+            return loaded
         }
     }
 
-    private static func loadDocument(in folder: URL, override: (path: String, data: Data)? = nil) throws -> LedgerDocument {
+    private static func loadDocument(in folder: URL, override: (path: String, data: Data)? = nil,
+                                     requireComplete: Bool = false, previous: Snapshot? = nil) throws -> Snapshot {
         var document = LedgerDocument()
+        var fingerprint: [String: Data] = [:]
         var visited: Set<String> = []
         var checks: [LedgerCheck] = []
         let base = folder.standardizedFileURL
@@ -129,6 +171,7 @@ enum LedgerFiles {
             do {
                 let bytes = try (override?.path == path ? override!.data : read(file))
                 guard String(data: bytes, encoding: .utf8) != nil else { throw LedgerFileError("File is not UTF-8.") }
+                fingerprint[path] = Data(SHA256.hash(data: bytes))
                 let parsed = Beancount.parse(bytes, path: path)
                 document.files.append(path)
                 document.transactions += parsed.document.transactions
@@ -161,14 +204,16 @@ enum LedgerFiles {
                 document.acb.openingValues += parsed.document.acb.openingValues
                 for entry in parsed.includes {
                     do {
-                        let matches = try expand(entry.path, from: file.deletingLastPathComponent(), inside: base)
+                        let matches = try expand(entry.path, from: file.deletingLastPathComponent(), inside: base, requireComplete: requireComplete)
                         guard !matches.isEmpty else { throw LedgerFileError("No file matches \(entry.path).") }
                         for match in matches { try visit(match, referringPath: path, line: entry.line) }
                     } catch {
+                        if requireComplete { throw LedgerAccessError(error) }
                         document.notices.append(.init(path: path, line: entry.line, message: error.localizedDescription))
                     }
                 }
             } catch {
+                if requireComplete { throw LedgerAccessError(error) }
                 if let referringPath {
                     document.notices.append(.init(path: referringPath, line: line, message: "Could not read \(path): \(error.localizedDescription)"))
                 } else {
@@ -176,12 +221,18 @@ enum LedgerFiles {
                 }
             }
         }
-        try visit(base.appendingPathComponent(document.root, isDirectory: false))
+        do { try visit(base.appendingPathComponent(document.root, isDirectory: false)) }
+        catch {
+            if requireComplete { throw LedgerAccessError(error) }
+            throw error
+        }
+        // Still read every source and rediscover every include before reusing the booked document.
+        if let previous, previous.fingerprint == fingerprint { return previous }
         LedgerBooking.finish(&document, checks: checks)
-        return document
+        return Snapshot(document: document, fingerprint: fingerprint)
     }
 
-    private static func expand(_ pattern: String, from directory: URL, inside folder: URL) throws -> [URL] {
+    private static func expand(_ pattern: String, from directory: URL, inside folder: URL, requireComplete: Bool) throws -> [URL] {
         let absolute: String
         if pattern.hasPrefix("/") { absolute = pattern }
         else if pattern.hasPrefix("~") { absolute = (pattern as NSString).expandingTildeInPath }
@@ -217,8 +268,10 @@ enum LedgerFiles {
             if part.contains(where: { "*?[".contains($0) }) {
                 let children = try fileManager.contentsOfDirectory(at: current, includingPropertiesForKeys: [.isDirectoryKey])
                 return try children.filter { child in
-                    fnmatch(part, child.lastPathComponent, FNM_PERIOD) == 0 &&
-                        (index == components.count - 1 || (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true)
+                    guard fnmatch(part, child.lastPathComponent, FNM_PERIOD) == 0 else { return false }
+                    if index == components.count - 1 { return true }
+                    if requireComplete { return try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true }
+                    return (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
                 }.flatMap { try walk($0, at: index + 1) }
             }
             let next = current.appendingPathComponent(part, isDirectory: index < components.count - 1)
@@ -248,9 +301,10 @@ enum LedgerFiles {
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinated in
             result = Result { try Data(contentsOf: coordinated) }
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw LedgerFileError("The file is unavailable.") }
-        return try result.get()
+        if let coordinationError { throw LedgerAccessError(coordinationError) }
+        guard let result else { throw LedgerAccessError(LedgerFileError("The file is unavailable.")) }
+        do { return try result.get() }
+        catch { throw LedgerAccessError(error) }
     }
 
     private static func coordinateWrite(_ url: URL, _ write: (URL) throws -> Void) throws {
@@ -259,8 +313,8 @@ enum LedgerFiles {
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { coordinated in
             result = Result { try write(coordinated) }
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw LedgerFileError("The file is not writable.") }
+        if let coordinationError { throw LedgerAccessError(coordinationError) }
+        guard let result else { throw LedgerAccessError(LedgerFileError("The file is not writable.")) }
         try result.get()
     }
 }
