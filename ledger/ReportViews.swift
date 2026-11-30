@@ -439,6 +439,7 @@ private struct StatementPlot: View {
 
 struct AccountTable: View {
     var root: LedgerAccountRow
+    var sign: Decimal = 1
     var preferred: String
     var defaults: Set<String>
     @Binding var overrides: [String: Bool]
@@ -474,7 +475,7 @@ struct AccountTable: View {
                     }
                     disclosure(row.node, isRoot: isRoot)
                     Button { openAccount(row.node.path) } label: {
-                        AccountTableLabel(node: row.node, isRoot: isRoot, preferred: currency, showCode: multi || isRoot)
+                        AccountTableLabel(node: row.node, sign: sign, isRoot: isRoot, preferred: currency, showCode: multi || isRoot)
                     }
                     .buttonStyle(LedgerPress())
                     .accessibilityAddTraits(isRoot ? .isHeader : [])
@@ -539,6 +540,7 @@ struct AccountTable: View {
 
 private struct AccountTableLabel: View {
     let node: LedgerAccountRow
+    let sign: Decimal
     let isRoot: Bool
     let preferred: String?
     let showCode: Bool
@@ -573,7 +575,7 @@ private struct AccountTableLabel: View {
 
     private var values: some View {
         VStack(alignment: .trailing, spacing: 2) {
-            LedgerAmounts(totals: node.totals, preferred: preferred, showCode: showCode, prominent: isRoot)
+            LedgerAmounts(totals: node.totals.signed(sign), preferred: preferred, showCode: showCode, prominent: isRoot)
             ForEach(node.gains.amounts(preferred: preferred), id: \.currency) { gain in
                 LedgerGainText(gain: gain, showCode: showCode || node.gains.values.count > 1)
             }

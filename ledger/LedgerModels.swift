@@ -293,10 +293,158 @@ enum LedgerGainBasis: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
+struct LedgerYearMonth: Hashable, Comparable, Identifiable, Sendable {
+    var year: Int
+    var month: Int
+
+    var id: String { iso }
+    var iso: String { String(format: "%04d-%02d", year, month) }
+
+    init(year: Int, month: Int) {
+        self.year = year
+        self.month = month
+    }
+
+    init(_ date: Date) {
+        let parts = LedgerDates.calendar.dateComponents([.year, .month], from: date)
+        year = parts.year!
+        month = parts.month!
+    }
+
+    static func parse(_ text: String) -> Self? {
+        let parts = text.split(separator: "-")
+        guard parts.count == 2, parts[0].count == 4, parts[1].count == 2,
+              let y = Int(parts[0]), let m = Int(parts[1]), y > 0, (1...12).contains(m) else { return nil }
+        return .init(year: y, month: m)
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.year != rhs.year ? lhs.year < rhs.year : lhs.month < rhs.month
+    }
+
+    var firstDay: Date {
+        LedgerDates.calendar.date(from: DateComponents(year: year, month: month, day: 1))!
+    }
+
+    var lastDay: Date {
+        let interval = LedgerDates.calendar.dateInterval(of: .month, for: firstDay)!
+        return LedgerDates.adding(-1, to: interval.end)
+    }
+
+    func adding(months delta: Int) -> Self {
+        let total = year * 12 + (month - 1) + delta
+        let y = total >= 0 ? total / 12 : (total - 11) / 12
+        let m = total - y * 12 + 1
+        return .init(year: y, month: m)
+    }
+
+    var previous: Self { adding(months: -1) }
+    var next: Self { adding(months: 1) }
+
+    static func months(from start: Self, through end: Self) -> [Self] {
+        guard start <= end else { return [] }
+        var result: [Self] = []
+        var current = start
+        while current <= end {
+            result.append(current)
+            current = current.next
+        }
+        return result
+    }
+}
+
+enum LedgerBudgetRepeatEnd: Hashable, Comparable, Sendable {
+    case month(LedgerYearMonth)
+    case forever
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.month(let a), .month(let b)): a < b
+        case (.month, .forever): true
+        case (.forever, _): false
+        }
+    }
+}
+
+struct LedgerBudgetMapping: Hashable, Sendable {
+    var pattern: String
+    var account: String
+}
+
+struct LedgerBudgetDirective: Hashable, Sendable {
+    enum Kind: Hashable, Sendable {
+        case allocate(account: String, amount: LedgerAmount)
+        case allocateFill(pattern: String)
+        case incomeOverride(amount: LedgerAmount)
+    }
+
+    var date: Date
+    var month: LedgerYearMonth
+    var kind: Kind
+    var repeatUntil: LedgerBudgetRepeatEnd?
+    var source: LedgerSource?
+
+    var effectiveEnd: LedgerBudgetRepeatEnd { repeatUntil ?? .month(month) }
+}
+
+struct LedgerBudgetSettings: Sendable {
+    var enabled = false
+    var extensionDate: LedgerYearMonth?
+    var startDate: LedgerYearMonth?
+    var monthsAhead: Int?
+    var allowNegativeRollover: Bool?
+    var includeStartingBalance: Bool?
+    var budgetAccounts: [String] = []
+    var ignoreAccounts: [String] = []
+    var incomeAccounts: [String] = []
+    var mappings: [LedgerBudgetMapping] = []
+    var currencies: [String] = []
+    var directives: [LedgerBudgetDirective] = []
+    var files: [String] = []
+
+    var isConfigured: Bool {
+        enabled || startDate != nil || !budgetAccounts.isEmpty || !directives.isEmpty
+    }
+
+    var effectiveStartDate: LedgerYearMonth {
+        startDate ?? extensionDate ?? LedgerYearMonth(year: 1970, month: 1)
+    }
+
+    mutating func merge(_ other: LedgerBudgetSettings) {
+        enabled = enabled || other.enabled
+        if let value = other.extensionDate { extensionDate = value }
+        if let value = other.startDate { startDate = value }
+        if let value = other.monthsAhead { monthsAhead = value }
+        if let value = other.allowNegativeRollover { allowNegativeRollover = value }
+        if let value = other.includeStartingBalance { includeStartingBalance = value }
+        budgetAccounts += other.budgetAccounts
+        ignoreAccounts += other.ignoreAccounts
+        incomeAccounts += other.incomeAccounts
+        mappings += other.mappings
+        for code in other.currencies where !currencies.contains(code) { currencies.append(code) }
+        directives += other.directives
+        for file in other.files where !files.contains(file) { files.append(file) }
+    }
+}
+
+struct LedgerBalanceAssertion: Identifiable, Hashable, Sendable {
+    var date: Date
+    var account: String
+    var amount: LedgerAmount
+    var tolerance: Decimal? = nil
+    var passed: Bool = true
+    var actual: Decimal? = nil
+    var path: String
+    var line: Int
+
+    var id: String { "\(path):\(line)" }
+}
+
 struct LedgerDocument: Sendable {
     var root = "ledger.beancount"
     var files: [String] = []
     var transactions: [LedgerTransaction] = []
+    var balanceAssertions: [LedgerBalanceAssertion] = []
     var prices: [LedgerPrice] = []
     var accounts: [String: LedgerAccount] = [:]
     var operatingCurrencies: [String] = []
@@ -305,6 +453,7 @@ struct LedgerDocument: Sendable {
     var booking = LedgerBookingOptions()
     var presentation = LedgerPresentation()
     var acb = LedgerACBSettings()
+    var budget = LedgerBudgetSettings()
 
     func root(for category: LedgerCategory) -> String { roots[category] ?? category.rawValue }
 
@@ -319,11 +468,18 @@ struct LedgerDocument: Sendable {
 }
 
 enum LedgerValueMode: String, CaseIterable, Identifiable, Sendable {
-    case cost = "Cost", market = "Market", cad = "CAD", usd = "USD"
+    case cost = "Cost", market = "Market", units = "Units", cad = "CAD", usd = "USD"
 
     var id: Self { self }
     var currency: String? { self == .cad || self == .usd ? rawValue : nil }
-    var label: String { currency.map { "Convert to \($0)" } ?? (self == .market ? "Market value" : "Cost") }
+    var label: String {
+        switch self {
+        case .cost: "Cost"
+        case .market: "Market value"
+        case .units: "Units"
+        case .cad, .usd: "Convert to \(rawValue)"
+        }
+    }
 }
 
 struct LedgerPeriod: Hashable, Sendable {

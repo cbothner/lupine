@@ -23,6 +23,8 @@ struct LedgerDraftPosting: Identifiable {
 }
 
 enum LedgerDraft {
+    private static let tagBodyPattern = try! NSRegularExpression(pattern: #"^[A-Za-z0-9\-_/.]+$"#)
+
     static func initialPostings(in document: LedgerDocument, context: String?, date: Date) -> [LedgerDraftPosting] {
         let day = LedgerDates.calendar.startOfDay(for: date)
         let selected = context.flatMap { document.accounts[$0] }.flatMap { $0.isOpen(on: day) ? $0 : nil }
@@ -30,6 +32,93 @@ enum LedgerDraft {
         let negative = selected.flatMap { document.category(of: $0.name)?.displaySign } == -1
         return [.init(account: selected?.name, currency: currency, negative: negative),
                 .init(currency: currency, negative: !negative)]
+    }
+
+    static func postings(from transaction: LedgerTransaction, in document: LedgerDocument, decimalSeparator: String) -> [LedgerDraftPosting] {
+        let fallbackCurrency = document.operatingCurrencies.first ?? "CAD"
+        let mapped = transaction.postings.map { posting -> LedgerDraftPosting in
+            let units = posting.units
+            let currency = units?.currency ?? posting.currencyHint
+                ?? document.accounts[posting.account]?.currencies.first ?? fallbackCurrency
+            let negative = (units?.number ?? 0) < 0
+            let quantity = units.map { formatQuantity(abs($0.number), places: posting.unitPlaces, decimalSeparator: decimalSeparator) } ?? ""
+            return LedgerDraftPosting(
+                account: posting.account,
+                quantity: quantity,
+                currency: currency,
+                negative: negative,
+                annotation: posting.annotation
+            )
+        }
+        if mapped.count >= 2 { return mapped }
+        if mapped.count == 1 {
+            return mapped + [.init(currency: mapped[0].currency, negative: !mapped[0].negative)]
+        }
+        return initialPostings(in: document, context: nil, date: transaction.date)
+    }
+
+    static func formatQuantity(_ value: Decimal, places: Int?, decimalSeparator: String) -> String {
+        let naturalPlaces = max(0, -value.exponent)
+        let minPlaces = places ?? naturalPlaces
+        let maxPlaces = max(minPlaces, naturalPlaces)
+        let style = Decimal.FormatStyle.number
+            .grouping(.never)
+            .precision(.fractionLength(minPlaces...maxPlaces))
+            .locale(Locale(identifier: "en_US_POSIX"))
+        return value.formatted(style).replacingOccurrences(of: ".", with: decimalSeparator)
+    }
+
+    static func normalizeTag(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let prefix: String
+        let body: String
+        if trimmed.hasPrefix("#") || trimmed.hasPrefix("^") {
+            prefix = String(trimmed.prefix(1))
+            body = String(trimmed.dropFirst())
+        } else {
+            prefix = "#"
+            body = trimmed
+        }
+        guard !body.isEmpty,
+              tagBodyPattern.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)) != nil else {
+            return nil
+        }
+        return prefix + body
+    }
+
+    static func metadataLines(from source: LedgerSource?) -> [String] {
+        guard let source else { return [] }
+        let lines = source.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.count > 1 else { return [] }
+        var result: [String] = []
+        for line in lines.dropFirst() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix(";") { continue }
+            guard let key = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace).first,
+                  key.last == ":", key.first?.isLowercase == true else { break }
+            result.append(line)
+        }
+        return result
+    }
+
+    static func formatTransaction(date: Date, flag: String = "*", payee: String, memo: String,
+                                  tags: [String], postings: [LedgerDraftPosting],
+                                  metadataLines: [String] = [], decimalSeparator: String) -> String? {
+        let lines = postings.compactMap { $0.line(decimalSeparator: decimalSeparator) }
+        guard lines.count == postings.count, lines.count >= 2 else { return nil }
+        let party = payee.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = memo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heading = party.isEmpty ? Beancount.quote(notes) : Beancount.quote(party) + " " + Beancount.quote(notes)
+        var seenTags: Set<String> = []
+        var normalizedTags: [String] = []
+        for tag in tags {
+            guard let normalized = normalizeTag(tag) else { return nil }
+            if seenTags.insert(normalized).inserted { normalizedTags.append(normalized) }
+        }
+        let tagSuffix = normalizedTags.isEmpty ? "" : " " + normalizedTags.joined(separator: " ")
+        let header = "\(LedgerDates.iso(date)) \(flag) \(heading)\(tagSuffix)"
+        return ([header] + metadataLines + lines).joined(separator: "\n")
     }
 
     enum Status: Equatable {
@@ -42,26 +131,67 @@ enum LedgerDraft {
         var canSave: Bool { self == .balanced || self == .needsBooking }
     }
 
-    static func status(_ drafts: [LedgerDraftPosting], decimalSeparator: String) -> Status {
+    static func status(_ drafts: [LedgerDraftPosting], decimalSeparator: String,
+                       booking: LedgerBookingOptions? = nil) -> Status {
         guard drafts.count >= 2,
               drafts.allSatisfy({ $0.account != nil && !$0.quantity.trimmingCharacters(in: .whitespaces).isEmpty }) else { return .incomplete }
         var totals = LedgerTotals()
+        var magnitude: [String: Decimal] = [:]
+        var parsed: [LedgerPosting] = []
         var needsBooking = false
         for draft in drafts {
             guard let post = parse(draft, decimalSeparator: decimalSeparator), let units = post.units else { return .invalid }
+            parsed.append(post)
             // An explicit cost on a reduction must also match an existing lot; the write
             // path re-books even transactions with a fully known, zero residual here.
             if let cost = post.cost {
                 if let rate = cost.rate(for: units) {
                     let weight = units.number * (cost.per ?? 0) + (units.number < 0 ? -1 : 1) * (cost.total ?? 0)
-                    totals.add(.init(number: weight, currency: rate.currency))
+                    let amount = LedgerAmount(number: weight, currency: rate.currency)
+                    totals.add(amount)
+                    magnitude[amount.currency] = max(magnitude[amount.currency, default: 0], abs(amount.number))
                 } else { needsBooking = true }
             } else {
-                for weight in post.weights { totals.add(weight) }
+                for weight in post.weights {
+                    totals.add(weight)
+                    magnitude[weight.currency] = max(magnitude[weight.currency, default: 0], abs(weight.number))
+                }
             }
         }
         if needsBooking { return .needsBooking }
-        return totals.values.isEmpty ? .balanced : .unbalanced(totals)
+        if totals.values.isEmpty { return .balanced }
+        if let booking {
+            let tolerances = inferredTolerances(for: parsed, options: booking)
+            let fallback = booking.tolerance["*"] ?? 0
+            var residual = LedgerTotals()
+            for amount in totals.amounts(preferred: nil) {
+                let epsilon = magnitude[amount.currency, default: 0] * Decimal(sign: .plus, exponent: -27, significand: 1)
+                if abs(amount.number) > max(tolerances[amount.currency] ?? fallback, epsilon) {
+                    residual.add(amount)
+                }
+            }
+            return residual.values.isEmpty ? .balanced : .unbalanced(residual)
+        }
+        return .unbalanced(totals)
+    }
+
+    private static func inferredTolerances(for postings: [LedgerPosting], options: LedgerBookingOptions) -> [String: Decimal] {
+        var result = options.tolerance
+        var byCost: [String: Decimal] = [:]
+        for posting in postings {
+            guard let code = posting.units?.currency, let places = posting.unitPlaces, places > 0 else { continue }
+            let tolerance = Decimal(sign: .plus, exponent: -places, significand: 1) * options.toleranceMultiplier
+            result[code] = max(result[code, default: 0], tolerance)
+            if options.inferToleranceFromCost {
+                if let cost = posting.cost, let code = cost.currency {
+                    let limit = [cost.per, cost.total].compactMap { $0 }.map { $0 * tolerance }.min() ?? Decimal(0.5)
+                    byCost[code, default: 0] += min(limit, Decimal(0.5))
+                }
+                if let price = posting.unitPrice { byCost[price.currency, default: 0] += min(Decimal(0.5), tolerance * price.number) }
+            }
+        }
+        for (code, tolerance) in byCost { result[code] = max(result[code, default: 0], tolerance) }
+        return result
     }
 
     static func fill(_ drafts: [LedgerDraftPosting], decimalSeparator: String) -> (id: UUID, amount: Decimal)? {

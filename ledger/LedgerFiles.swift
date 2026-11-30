@@ -26,6 +26,7 @@ enum LedgerFiles {
     enum Change: Sendable {
         case append(path: String, text: String)
         case replace(source: LedgerSource, text: String)
+        case editBudget(LedgerBudgetEdit, expectedHash: Data? = nil)
     }
 
     static func load(folder: URL) throws -> LedgerDocument {
@@ -74,12 +75,16 @@ enum LedgerFiles {
     private static func saveSnapshot(_ change: Change, in folder: URL, document: LedgerDocument,
                                      requireComplete: Bool) throws -> Snapshot {
         try withAccess(to: folder) {
+            if case .editBudget(let edit, let expectedHash) = change {
+                return try saveBudget(edit, expectedHash: expectedHash, in: folder, document: document, requireComplete: requireComplete)
+            }
             let path: String
             let text: String
             let original: LedgerSource?
             switch change {
             case .append(let file, let entry): (path, text, original) = (file, entry, nil)
             case .replace(let source, let entry): (path, text, original) = (source.path, entry, source)
+            case .editBudget: preconditionFailure("Handled above")
             }
             guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
             let target = folder.appendingPathComponent(path, isDirectory: false)
@@ -123,31 +128,75 @@ enum LedgerFiles {
             guard candidate.transactions.contains(where: { $0.source?.path == path && $0.source?.line == line }) else {
                 throw LedgerFileError("This file is no longer included or the transaction could not be booked.")
             }
-            // Reject new errors elsewhere, for example a later sale depending on a lot
-            // that this edit changed. Ignore line shifts of existing notices.
-            let existing = document.notices.reduce(into: [String: Int]()) { $0[$1.path + "\0" + $1.message, default: 0] += 1 }
-            var seen: [String: Int] = [:]
-            for issue in candidate.notices {
-                let key = issue.path + "\0" + issue.message
-                seen[key, default: 0] += 1
-                if seen[key, default: 0] > existing[key, default: 0] {
-                    throw LedgerFileError("\(issue.location) · \(issue.message)")
-                }
-            }
-            try coordinateWrite(target) { url in
-                guard inside(url, folder: folder) else {
-                    throw LedgerFileError("The file changed on disk. Reload the ledger and try again.")
-                }
-                let current: Data
-                do { current = try Data(contentsOf: url) }
-                catch { throw LedgerAccessError(error) }
-                guard current == snapshot else {
-                    throw LedgerFileError("The file changed on disk. Reload the ledger and try again.")
-                }
-                do { try output.write(to: url, options: .atomic) }
-                catch { throw LedgerAccessError(error) }
-            }
+            try rejectNewNotices(before: document, after: candidate)
+            try writeVerified(output, matching: snapshot, to: target, inside: folder)
             return loaded
+        }
+    }
+
+    private static func saveBudget(_ edit: LedgerBudgetEdit, expectedHash: Data?, in folder: URL,
+                                   document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+        let path = edit.path
+        guard document.files.contains(path) else { throw LedgerFileError("This budget file is no longer in the ledger.") }
+        let target = folder.appendingPathComponent(path, isDirectory: false)
+        guard inside(target, folder: folder) else { throw LedgerFileError("The budget file is outside the selected folder.") }
+        let snapshot = try read(target)
+        if let expectedHash, Data(SHA256.hash(data: snapshot)) != expectedHash {
+            throw LedgerFileError("The budget file changed on disk. Reload the ledger and try again.")
+        }
+        let output = try LedgerBudgetEditor.apply(edit, to: snapshot, format: document.presentation.format)
+        guard String(data: output, encoding: .utf8) != nil, !output.contains(0) else {
+            throw LedgerFileError("Could not encode updated budget file.")
+        }
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let candidate = loaded.document
+        try rejectNewNotices(before: document, after: candidate)
+        let checkDate = max(LedgerDates.calendar.startOfDay(for: .now), edit.month.firstDay)
+        try rejectNewBudgetErrors(before: document, after: candidate, today: checkDate)
+        try writeVerified(output, matching: snapshot, to: target, inside: folder)
+        return loaded
+    }
+
+    private static func rejectNewNotices(before document: LedgerDocument, after candidate: LedgerDocument) throws {
+        // Reject new errors elsewhere, for example a later sale depending on a lot
+        // that this edit changed. Ignore line shifts of existing notices.
+        let existing = document.notices.reduce(into: [String: Int]()) { $0[$1.path + "\0" + $1.message, default: 0] += 1 }
+        var seen: [String: Int] = [:]
+        for issue in candidate.notices {
+            let key = issue.path + "\0" + issue.message
+            seen[key, default: 0] += 1
+            if seen[key, default: 0] > existing[key, default: 0] {
+                throw LedgerFileError("\(issue.location) · \(issue.message)")
+            }
+        }
+    }
+
+    private static func rejectNewBudgetErrors(before document: LedgerDocument, after candidate: LedgerDocument, today: Date) throws {
+        let previous = LedgerBudget.build(document: document, today: today).errors
+            .reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+        let next = LedgerBudget.build(document: candidate, today: today).errors
+        var seen: [String: Int] = [:]
+        for error in next {
+            seen[error, default: 0] += 1
+            if seen[error, default: 0] > previous[error, default: 0] {
+                throw LedgerFileError(error)
+            }
+        }
+    }
+
+    private static func writeVerified(_ output: Data, matching snapshot: Data, to target: URL, inside folder: URL) throws {
+        try coordinateWrite(target) { url in
+            guard inside(url, folder: folder) else {
+                throw LedgerFileError("The file changed on disk. Reload the ledger and try again.")
+            }
+            let current: Data
+            do { current = try Data(contentsOf: url) }
+            catch { throw LedgerAccessError(error) }
+            guard current == snapshot else {
+                throw LedgerFileError("The file changed on disk. Reload the ledger and try again.")
+            }
+            do { try output.write(to: url, options: .atomic) }
+            catch { throw LedgerAccessError(error) }
         }
     }
 
@@ -202,6 +251,7 @@ enum LedgerFiles {
                 document.acb.accountRoots.formUnion(parsed.document.acb.accountRoots)
                 document.acb.residencyDates.formUnion(parsed.document.acb.residencyDates)
                 document.acb.openingValues += parsed.document.acb.openingValues
+                document.budget.merge(parsed.document.budget)
                 for entry in parsed.includes {
                     do {
                         let matches = try expand(entry.path, from: file.deletingLastPathComponent(), inside: base, requireComplete: requireComplete)

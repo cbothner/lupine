@@ -1,38 +1,103 @@
 import SwiftUI
 
 struct TransactionForm: View {
-    private enum Field: Hashable { case payee, memo, account(UUID), amount(UUID), annotation(UUID) }
+    private enum Field: Hashable { case payee, memo, tag, account(UUID), amount(UUID), annotation(UUID) }
 
     let document: LedgerDocument
     let sample: Bool
     let save: (LedgerFiles.Change) async throws -> Void
+    private let editingSource: LedgerSource?
+    private let transactionFlag: String
+    private let metadataLines: [String]
+    private let onCancel: (() -> Void)?
+    private let onSaved: (() -> Void)?
     private let currencies: [String]
     private let defaultCurrency: String
     private let suggestions: LedgerEntrySuggestions
 
-    @State private var date = LedgerDates.calendar.startOfDay(for: .now)
+    @State private var date: Date
     @State private var postings: [LedgerDraftPosting]
-    @State private var expandedAnnotations: Set<UUID> = []
+    @State private var expandedAnnotations: Set<UUID>
     @State private var accountQueries: [UUID: String] = [:]
-    @State private var payee = ""
-    @State private var memo = ""
+    @State private var payee: String
+    @State private var memo: String
+    @State private var tags: [String]
+    @State private var tagInput = ""
+    @State private var showingTags: Bool
     @State private var file: String
     @State private var error: String?
     @State private var saving = false
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
 
-    init(document: LedgerDocument, sample: Bool, account: String?, save: @escaping (LedgerFiles.Change) async throws -> Void) {
+    init(document: LedgerDocument, sample: Bool, account: String?,
+         save: @escaping (LedgerFiles.Change) async throws -> Void) {
+        let initial = LedgerDraft.initialPostings(in: document, context: account, date: .now)
+        self.init(
+            document: document,
+            sample: sample,
+            editingSource: nil,
+            flag: "*",
+            date: LedgerDates.calendar.startOfDay(for: .now),
+            payee: "",
+            memo: "",
+            tags: [],
+            postings: initial,
+            metadataLines: [],
+            file: document.root,
+            onCancel: nil,
+            onSaved: nil,
+            save: save
+        )
+    }
+
+    init(document: LedgerDocument, sample: Bool, editing transaction: LedgerTransaction, source: LedgerSource,
+         onCancel: (() -> Void)? = nil, onSaved: (() -> Void)? = nil,
+         save: @escaping (LedgerFiles.Change) async throws -> Void) {
+        let separator = Locale.current.decimalSeparator ?? "."
+        let initial = LedgerDraft.postings(from: transaction, in: document, decimalSeparator: separator)
+        self.init(
+            document: document,
+            sample: sample,
+            editingSource: source,
+            flag: transaction.flag,
+            date: transaction.date,
+            payee: transaction.payee,
+            memo: transaction.narration,
+            tags: transaction.tags,
+            postings: initial,
+            metadataLines: LedgerDraft.metadataLines(from: source),
+            file: source.path,
+            onCancel: onCancel,
+            onSaved: onSaved,
+            save: save
+        )
+    }
+
+    private init(document: LedgerDocument, sample: Bool, editingSource: LedgerSource?, flag: String,
+                 date: Date, payee: String, memo: String, tags: [String], postings: [LedgerDraftPosting],
+                 metadataLines: [String], file: String, onCancel: (() -> Void)?, onSaved: (() -> Void)?,
+                 save: @escaping (LedgerFiles.Change) async throws -> Void) {
         self.document = document
         self.sample = sample
+        self.editingSource = editingSource
+        self.transactionFlag = flag
+        self.metadataLines = metadataLines
+        self.onCancel = onCancel
+        self.onSaved = onSaved
         self.save = save
-        let initial = LedgerDraft.initialPostings(in: document, context: account, date: .now)
-        let currency = initial[0].currency
+        let currency = postings.first?.currency ?? document.operatingCurrencies.first ?? "CAD"
         defaultCurrency = currency
-        _postings = State(initialValue: initial)
-        _file = State(initialValue: document.root)
+        _date = State(initialValue: date)
+        _postings = State(initialValue: postings)
+        _expandedAnnotations = State(initialValue: Set(postings.filter { !$0.annotation.isEmpty }.map(\.id)))
+        _payee = State(initialValue: payee)
+        _memo = State(initialValue: memo)
+        _tags = State(initialValue: tags)
+        _showingTags = State(initialValue: !tags.isEmpty)
+        _file = State(initialValue: file)
         suggestions = LedgerEntrySuggestions(document: document)
-        var codes = Set(document.operatingCurrencies + ["CAD", "USD", currency])
+        var codes = Set(document.operatingCurrencies + ["CAD", "USD", currency] + postings.map(\.currency))
         for account in document.accounts.values { codes.formUnion(account.currencies) }
         for tx in document.transactions {
             for post in tx.postings { if let code = post.units?.currency { codes.insert(code) } }
@@ -41,6 +106,12 @@ struct TransactionForm: View {
     }
 
     private var decimalSeparator: String { Locale.current.decimalSeparator ?? "." }
+
+    private var isEditing: Bool { editingSource != nil }
+
+    private var pendingTagValid: Bool {
+        tagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || LedgerDraft.normalizeTag(tagInput) != nil
+    }
 
     private func openAccount(_ name: String?) -> LedgerAccount? {
         let day = LedgerDates.calendar.startOfDay(for: date)
@@ -52,13 +123,18 @@ struct TransactionForm: View {
     }
 
     var body: some View {
-        let status = LedgerDraft.status(postings, decimalSeparator: decimalSeparator)
+        let status = LedgerDraft.status(postings, decimalSeparator: decimalSeparator, booking: document.booking)
         let fill = accountsValid ? LedgerDraft.fill(postings, decimalSeparator: decimalSeparator) : nil
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        headerSection
+                        VStack(alignment: .leading, spacing: 6) {
+                            headerSection
+                            if !showingTags && tags.isEmpty {
+                                addTagButton
+                            }
+                        }
                         postingsSection(status: status, fill: fill)
                         if let error {
                             HStack(alignment: .top, spacing: 6) {
@@ -76,7 +152,15 @@ struct TransactionForm: View {
                     .frame(maxWidth: 620)
                     .frame(maxWidth: .infinity)
                 }
-                .onChange(of: focus) { _, field in
+                .onChange(of: focus) { old, field in
+                    if old == .tag && field != .tag {
+                        if LedgerDraft.normalizeTag(tagInput) != nil {
+                            commitTagInput()
+                        }
+                        if tags.isEmpty && tagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            showingTags = false
+                        }
+                    }
                     if let field, field != .payee {
                         withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(field, anchor: .top) }
                     }
@@ -84,23 +168,33 @@ struct TransactionForm: View {
                 #if os(iOS)
                 .safeAreaInset(edge: .bottom, spacing: 0) { keyboardBar }
                 .task {
+                    guard !isEditing else { return }
                     // The sheet's text fields can't become first responder during presentation.
                     try? await Task.sleep(for: .milliseconds(350))
                     if !Task.isCancelled, focus == nil { focus = .payee }
                 }
                 #else
-                .defaultFocus($focus, .payee)
+                .defaultFocus($focus, isEditing ? nil : .payee)
                 #endif
             }
             .scrollDismissesKeyboard(.never)
             .foregroundStyle(LedgerStyle.ink)
             .background(LedgerStyle.background.ignoresSafeArea())
-            .ledgerNavigationTitle("New Transaction")
+            .ledgerNavigationTitle(isEditing ? "Edit Transaction" : "New Transaction")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        if let onCancel { onCancel() } else { dismiss() }
+                    }
+                    .disabled(saving)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     if saving { ProgressView() }
-                    else { Button("Save", action: submit).fontWeight(.semibold).disabled(!status.canSave || !accountsValid) }
+                    else {
+                        Button("Save", action: submit)
+                            .fontWeight(.semibold)
+                            .disabled(!status.canSave || !accountsValid || !pendingTagValid)
+                    }
                 }
             }
             .disabled(saving)
@@ -166,8 +260,137 @@ struct TransactionForm: View {
             .padding(.horizontal, 12)
             .frame(minHeight: 40)
             .id(Field.memo)
+
+            if showingTags || !tags.isEmpty {
+                LedgerRule().padding(.leading, 12)
+                tagsRow
+                if focus == .tag {
+                    let matches = suggestions.tagMatches(tagInput).filter { !tags.contains($0) }
+                    suggestionRows(matches, title: hasQuery(tagInput) ? "Matching tags" : "Recent tags") { tag in
+                        addTag(tag)
+                        tagInput = ""
+                        focus = nil
+                    }
+                }
+            }
         }
         .ledgerPanel(radius: 10)
+    }
+
+    private var addTagButton: some View {
+        Button {
+            showingTags = true
+            focus = .tag
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "number")
+                    .font(.caption2.weight(.semibold))
+                Text("Add tag")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(LedgerStyle.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle().inset(by: -6))
+        }
+        .buttonStyle(LedgerPress())
+    }
+
+    private var tagsRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            fieldLabel("Tags")
+                .padding(.top, 11)
+            VStack(alignment: .leading, spacing: 6) {
+                if !tags.isEmpty {
+                    LedgerFlowLayout(spacing: 6, lineSpacing: 5) {
+                        ForEach(tags, id: \.self) { tag in
+                            Button {
+                                tags.removeAll { $0 == tag }
+                                if tags.isEmpty && tagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && focus != .tag {
+                                    showingTags = false
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(verbatim: tag)
+                                        .font(.system(.caption, design: .monospaced).weight(.medium))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .opacity(0.75)
+                                }
+                                .foregroundStyle(LedgerStyle.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(LedgerStyle.accentTint, in: Capsule())
+                                .contentShape(Rectangle().inset(by: -4))
+                            }
+                            .buttonStyle(LedgerPress())
+                            .accessibilityLabel("Remove tag \(tag)")
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+
+                HStack(spacing: 6) {
+                    TextField(tags.isEmpty ? "#tag" : "Add another", text: $tagInput)
+                        .font(.system(.footnote, design: .monospaced))
+                        .focused($focus, equals: .tag)
+                        .ledgerCodeInput()
+                        .submitLabel(.done)
+                        .onSubmit {
+                            commitTagInput()
+                            focus = nil
+                        }
+                        .onChange(of: tagInput) { _, new in
+                            if let split = new.firstIndex(where: { $0 == " " || $0 == "," }) {
+                                let head = String(new[..<split])
+                                let tail = String(new[new.index(after: split)...])
+                                if head.isEmpty {
+                                    tagInput = tail
+                                } else if let normalized = LedgerDraft.normalizeTag(head) {
+                                    addTag(normalized)
+                                    tagInput = tail.trimmingCharacters(in: .whitespaces)
+                                }
+                            }
+                        }
+                        .accessibilityLabel("Tag")
+
+                    if let normalized = LedgerDraft.normalizeTag(tagInput), !tags.contains(normalized) {
+                        Button("Add") {
+                            commitTagInput()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(LedgerStyle.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(LedgerStyle.accentTint, in: RoundedRectangle(cornerRadius: 6))
+                        .buttonStyle(LedgerPress())
+                    }
+                }
+                .frame(minHeight: tags.isEmpty ? 40 : 30)
+
+                if !pendingTagValid {
+                    Text("Use letters, numbers, -, _, /, or .")
+                        .font(.caption2)
+                        .foregroundStyle(LedgerStyle.clay)
+                        .padding(.bottom, 6)
+                }
+            }
+            .padding(.bottom, tags.isEmpty || !pendingTagValid ? 0 : 4)
+        }
+        .padding(.horizontal, 12)
+        .id(Field.tag)
+    }
+
+    private func addTag(_ tag: String) {
+        guard let normalized = LedgerDraft.normalizeTag(tag), !tags.contains(normalized) else { return }
+        tags.append(normalized)
+    }
+
+    private func commitTagInput() {
+        let trimmed = tagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let normalized = LedgerDraft.normalizeTag(trimmed) else { return }
+        addTag(normalized)
+        tagInput = ""
     }
 
     private func fieldLabel(_ text: String) -> some View {
@@ -598,7 +821,9 @@ struct TransactionForm: View {
     private var destination: some View {
         HStack(spacing: 6) {
             Image(systemName: sample ? "book.closed" : "doc.text").accessibilityHidden(true)
-            if document.files.count > 1 && !sample {
+            if let source = editingSource {
+                Text(verbatim: sample ? "Sample ledger" : "\(source.path):\(source.line)")
+            } else if document.files.count > 1 && !sample {
                 Menu {
                     Picker("Save to", selection: $file) { ForEach(document.files, id: \.self) { Text(verbatim: $0).tag($0) } }
                 } label: {
@@ -618,20 +843,36 @@ struct TransactionForm: View {
     }
 
     private func submit() {
-        guard accountsValid, LedgerDraft.status(postings, decimalSeparator: decimalSeparator).canSave else { return }
-        let lines = postings.compactMap { $0.line(decimalSeparator: decimalSeparator) }
-        guard lines.count == postings.count else { return }
-        let party = payee.trimmingCharacters(in: .whitespacesAndNewlines)
-        let notes = memo.trimmingCharacters(in: .whitespacesAndNewlines)
-        let heading = party.isEmpty ? Beancount.quote(notes) : Beancount.quote(party) + " " + Beancount.quote(notes)
-        let text = (["\(LedgerDates.iso(date)) * \(heading)"] + lines).joined(separator: "\n")
+        guard accountsValid,
+              LedgerDraft.status(postings, decimalSeparator: decimalSeparator, booking: document.booking).canSave,
+              pendingTagValid else { return }
+        var effectiveTags = tags
+        let trimmedTag = tagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTag.isEmpty {
+            guard let normalized = LedgerDraft.normalizeTag(trimmedTag) else { return }
+            if !effectiveTags.contains(normalized) { effectiveTags.append(normalized) }
+        }
+        guard let text = LedgerDraft.formatTransaction(
+            date: date,
+            flag: transactionFlag,
+            payee: payee,
+            memo: memo,
+            tags: effectiveTags,
+            postings: postings,
+            metadataLines: metadataLines,
+            decimalSeparator: decimalSeparator
+        ) else { return }
+        let change: LedgerFiles.Change = editingSource.map { .replace(source: $0, text: text) }
+            ?? .append(path: file, text: text)
         focus = nil
         saving = true
         error = nil
         Task {
             defer { saving = false }
-            do { try await save(.append(path: file, text: text)); dismiss() }
-            catch { self.error = error.localizedDescription }
+            do {
+                try await save(change)
+                if let onSaved { onSaved() } else { dismiss() }
+            } catch { self.error = error.localizedDescription }
         }
     }
 }

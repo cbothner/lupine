@@ -5,13 +5,16 @@ struct LedgerRegister: View {
     var days: [LedgerJournalDay]
     var today: Date
     var account: String? = nil
+    var focusedAccounts: Set<String>? = nil
     var preferredCurrency: String? = nil
+    var useRowSummary: Bool = false
+    var bounded: Bool = true
     var canWrite: Bool
     var open: (LedgerTransaction) -> Void
 
     var body: some View {
         if days.isEmpty {
-            Text(account == nil ? "No transactions in this period." : "No activity for this account in this period.")
+            Text(emptyMessage)
                 .font(.footnote)
                 .foregroundStyle(LedgerStyle.muted)
                 .padding(.horizontal, LedgerStyle.margin)
@@ -22,7 +25,8 @@ struct LedgerRegister: View {
                 dateHeading(day.date)
                 ForEach(day.rows) { row in
                     Button { open(row.transaction) } label: {
-                        JournalEntryView(row: row, account: account, preferredCurrency: preferredCurrency)
+                        JournalEntryView(row: row, account: account, focusedAccounts: focusedAccounts,
+                                         preferredCurrency: preferredCurrency, useRowSummary: useRowSummary)
                     }
                     .buttonStyle(LedgerPress())
                     .accessibilityHint(canWrite && row.transaction.source != nil ? "Opens transaction details, where you can edit it." : "Opens transaction details.")
@@ -31,6 +35,9 @@ struct LedgerRegister: View {
                     if row.id != day.rows.last?.id {
                         LedgerRule(opacity: 0.7).padding(.leading, LedgerStyle.margin)
                     }
+                }
+                if !day.assertions.isEmpty {
+                    BalanceAssertionGroupView(assertions: day.assertions, afterTransactions: !day.rows.isEmpty)
                 }
             }
             .id(day.date)
@@ -60,12 +67,156 @@ struct LedgerRegister: View {
             LedgerRule()
         }
     }
+
+    private var emptyMessage: String {
+        if account == nil {
+            return bounded ? "No transactions in this period." : "No transactions."
+        }
+        return bounded ? "No activity for this account in this period." : "No activity for this account."
+    }
+}
+
+private struct BalanceAssertionGroupView: View {
+    let assertions: [LedgerBalanceAssertion]
+    var afterTransactions: Bool
+
+    private var failedCount: Int { assertions.reduce(0) { $0 + ($1.passed ? 0 : 1) } }
+    private var hasFailure: Bool { failedCount > 0 }
+    private var hasMixedStatus: Bool { failedCount > 0 && failedCount < assertions.count }
+
+    private var lineColor: Color { hasFailure ? LedgerStyle.clay : LedgerStyle.balanceAccent }
+    private var badgeInk: Color { hasFailure ? LedgerStyle.clay : LedgerStyle.positive }
+    private var badgeFill: Color { hasFailure ? LedgerStyle.peach : LedgerStyle.mint }
+
+    private var headerTitle: String {
+        if failedCount == 0 {
+            return assertions.count == 1 ? "Balance assertion" : "Balance assertions"
+        }
+        if assertions.count == 1 {
+            return "Balance assertion failed"
+        }
+        if failedCount == assertions.count {
+            return "Balance assertions failed"
+        }
+        return "\(failedCount) of \(assertions.count) assertions failed"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(lineColor)
+                    .frame(height: 2)
+                    .accessibilityHidden(true)
+
+                HStack(spacing: 4) {
+                    Image(systemName: hasFailure ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(headerTitle)
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(badgeInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(badgeFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(lineColor, lineWidth: 1))
+                .padding(.leading, 12)
+                .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.bottom, 7)
+
+            ForEach(Array(assertions.enumerated()), id: \.element.id) { index, assertion in
+                if index > 0 {
+                    LedgerRule(opacity: 0.55)
+                        .padding(.vertical, 6)
+                }
+                BalanceAssertionRow(assertion: assertion, showStatusIcon: hasMixedStatus)
+            }
+        }
+        .padding(.horizontal, LedgerStyle.margin)
+        .padding(.top, afterTransactions ? 2 : 10)
+        .padding(.bottom, 9)
+    }
+}
+
+private struct BalanceAssertionRow: View {
+    let assertion: LedgerBalanceAssertion
+    var showStatusIcon: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.ledgerFormat) private var format
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ViewThatFits(in: .horizontal) {
+                if !typeSize.isAccessibilitySize {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        accountLabel.fixedSize()
+                        Spacer(minLength: 4)
+                        amountView.fixedSize()
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    accountLabel
+                    amountView.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+            if assertion.tolerance != nil || !assertion.passed {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if !assertion.passed {
+                        Text(mismatchText)
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(LedgerStyle.clay)
+                    }
+                    Spacer(minLength: 0)
+                    if let tolerance = assertion.tolerance {
+                        Text("± \(format.amount(.init(number: tolerance, currency: assertion.amount.currency), exact: true))")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(LedgerStyle.muted)
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var mismatchText: String {
+        guard let actual = assertion.actual else { return "Balance mismatch" }
+        let code = assertion.amount.currency
+        let diff = actual - assertion.amount.number
+        return "Actual \(format.amount(.init(number: actual, currency: code))) (\(format.number(diff, currency: code, signed: true)))"
+    }
+
+    private var accountLabel: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if showStatusIcon || !assertion.passed {
+                Image(systemName: assertion.passed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(assertion.passed ? LedgerStyle.positive : LedgerStyle.clay)
+                    .accessibilityLabel(assertion.passed ? "Passed" : "Failed")
+            }
+            LedgerAccountPath(path: assertion.account)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(LedgerStyle.ink)
+                .multilineTextAlignment(.leading)
+        }
+    }
+
+    private var amountView: some View {
+        LedgerAmountText(amount: assertion.amount, showCode: true, signed: false,
+                         tint: assertion.passed ? LedgerStyle.ink : LedgerStyle.clay,
+                         font: .subheadline.weight(.medium))
+    }
 }
 
 private struct JournalEntryView: View {
     var row: LedgerJournalRow
     var account: String?
+    var focusedAccounts: Set<String>?
     var preferredCurrency: String?
+    var useRowSummary: Bool
 
     var body: some View {
         let tx = row.transaction
@@ -89,7 +240,29 @@ private struct JournalEntryView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                if let magnitude = summary.magnitude {
+                if useRowSummary {
+                    if let scoped = row.summary {
+                        LedgerAmountText(amount: scoped, showCode: true, signed: false,
+                                         tint: scoped.number == 0 ? LedgerStyle.muted : LedgerStyle.ink,
+                                         font: .subheadline.weight(.medium))
+                            .fixedSize()
+                    } else if let totals = row.scopedTotals {
+                        let items = totals.amounts(preferred: preferredCurrency)
+                        if items.isEmpty, let code = preferredCurrency {
+                            LedgerAmountText(amount: .init(number: 0, currency: code), showCode: true, signed: false,
+                                             tint: LedgerStyle.muted, font: .subheadline.weight(.medium))
+                                .fixedSize()
+                        } else if !items.isEmpty {
+                            VStack(alignment: .trailing, spacing: 1) {
+                                ForEach(items, id: \.currency) { amount in
+                                    LedgerAmountText(amount: amount, showCode: true, signed: false,
+                                                     tint: LedgerStyle.ink, font: .subheadline.weight(.medium))
+                                        .fixedSize()
+                                }
+                            }
+                        }
+                    }
+                } else if let magnitude = summary.magnitude {
                     LedgerAmountText(amount: magnitude, showCode: true, signed: false,
                                      tint: LedgerStyle.ink, font: .subheadline.weight(.medium))
                         .fixedSize()
@@ -119,7 +292,9 @@ private struct JournalEntryView: View {
                 LedgerFlowLayout(spacing: 8, lineSpacing: 2) {
                     ForEach(summary.legs.indices, id: \.self) { index in
                         let leg = summary.legs[index]
-                        let focused = account.map { LedgerDocument.contains(leg.account, in: $0) } ?? false
+                        let focused = focusedAccounts.map { $0.contains(leg.account) }
+                            ?? account.map { LedgerDocument.contains(leg.account, in: $0) }
+                            ?? false
                         LegToken(leg: leg, focused: focused)
                     }
                 }
@@ -222,44 +397,46 @@ private struct DetailPostingRow: View {
 
 struct TransactionSheet: View {
     let transaction: LedgerTransaction
+    let document: LedgerDocument
+    let sample: Bool
     var canWrite: Bool
     let save: (LedgerFiles.Change) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var editing = false
-    @State private var raw = ""
-    @State private var error: String?
-    @State private var saving = false
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if editing { editor }
-                else { details }
-            }
-            .foregroundStyle(LedgerStyle.ink)
-            .background(LedgerStyle.background.ignoresSafeArea())
-            .ledgerNavigationTitle(editing ? "Edit Source" : "Transaction")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(editing ? "Cancel" : "Done") {
-                        if editing { editing = false; error = nil } else { dismiss() }
-                    }
-                    .disabled(saving)
-                }
-                if let source = transaction.source {
-                    ToolbarItem(placement: .confirmationAction) {
-                        if saving { ProgressView() }
-                        else if editing { Button("Save") { submit(source) }.fontWeight(.semibold).disabled(raw == source.text || !canWrite) }
-                        else {
-                            Button("Edit") { raw = source.text; editing = true }.fontWeight(.semibold).disabled(!canWrite)
+        if editing, let source = transaction.source {
+            TransactionForm(
+                document: document,
+                sample: sample,
+                editing: transaction,
+                source: source,
+                onCancel: { editing = false },
+                onSaved: { dismiss() },
+                save: save
+            )
+        } else {
+            NavigationStack {
+                details
+                    .foregroundStyle(LedgerStyle.ink)
+                    .background(LedgerStyle.background.ignoresSafeArea())
+                    .ledgerNavigationTitle("Transaction")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { dismiss() }
+                        }
+                        if transaction.source != nil {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Edit") { editing = true }
+                                    .fontWeight(.semibold)
+                                    .disabled(!canWrite)
+                            }
                         }
                     }
-                }
             }
+            .tint(LedgerStyle.accent)
         }
-        .tint(LedgerStyle.accent)
-        .interactiveDismissDisabled(saving)
     }
 
     private var details: some View {
@@ -329,42 +506,6 @@ struct TransactionSheet: View {
             .padding(LedgerStyle.margin)
             .frame(maxWidth: 620)
             .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var editor: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let source = transaction.source {
-                Text(verbatim: "\(source.path):\(source.line)")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(LedgerStyle.muted)
-            }
-            TextEditor(text: $raw)
-                .font(.system(.footnote, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .ledgerPanel(radius: 10)
-                .ledgerCodeInput()
-                .accessibilityLabel("Beancount transaction source")
-                .disabled(saving)
-            if let error {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .font(.footnote)
-                    .foregroundStyle(LedgerStyle.clay)
-            }
-        }
-        .padding(LedgerStyle.margin)
-    }
-
-    private func submit(_ source: LedgerSource) {
-        saving = true
-        error = nil
-        Task {
-            defer { saving = false }
-            do {
-                try await save(.replace(source: source, text: raw))
-                dismiss()
-            } catch { self.error = error.localizedDescription }
         }
     }
 }

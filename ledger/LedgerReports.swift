@@ -40,12 +40,14 @@ struct LedgerChartPoint: Identifiable, Sendable {
 struct LedgerJournalRow: Identifiable, Sendable {
     var transaction: LedgerTransaction
     var summary: LedgerAmount?
+    var scopedTotals: LedgerTotals? = nil
     var id: String { transaction.id }
 }
 
 struct LedgerJournalDay: Identifiable, Sendable {
     var date: Date
     var rows: [LedgerJournalRow]
+    var assertions: [LedgerBalanceAssertion] = []
     var id: Date { date }
 }
 
@@ -124,15 +126,37 @@ enum LedgerReports {
 
     private typealias Inventory = [Holding: Decimal]
 
+    /// Builds the full, unbounded double-entry journal (all transactions and balance assertions).
+    static func journal(document: LedgerDocument) -> [LedgerJournalDay] {
+        var days: [LedgerJournalDay] = []
+        for (index, tx) in document.transactions.enumerated() {
+            if index % 256 == 0 && Task.isCancelled { return days }
+            if days.last?.date != tx.date { days.append(.init(date: tx.date, rows: [])) }
+            days[days.count - 1].rows.append(.init(transaction: tx, summary: nil, scopedTotals: nil))
+        }
+        if !document.balanceAssertions.isEmpty {
+            days = mergeAssertions(document.balanceAssertions, into: days)
+        }
+        days.reverse()
+        for i in days.indices { days[i].rows.reverse() }
+        return days
+    }
+
     static func make(document: LedgerDocument, period: LedgerPeriod, mode: LedgerValueMode, filter: String?,
-                     gainBasis: LedgerGainBasis = .lots, acbRoots: Set<String> = [], chartCadence: LedgerChartCadence? = nil) -> LedgerReport {
-        var prices = LedgerPriceBook(prices: mode == .cost ? [] : document.prices, operating: document.operatingCurrencies)
+                     gainBasis: LedgerGainBasis = .lots, acbRoots: Set<String> = [], chartCadence: LedgerChartCadence? = nil,
+                     includeChart: Bool = true) -> LedgerReport {
+        var prices = LedgerPriceBook(prices: mode == .cost || mode == .units ? [] : document.prices, operating: document.operatingCurrencies)
         let cadence = chartCadence ?? .inferred(for: period)
         var report = LedgerReport(chartCadence: cadence, preferredCurrency: mode.currency ?? document.operatingCurrencies.first ?? "CAD",
                                   format: document.presentation.format)
-        let start = period.start ?? document.transactions.first?.date ?? period.end
-        let ends = cadence.bucketEnds(from: start, through: period.end)
-        report.points = ends.map { LedgerChartPoint(date: $0) }
+        let ends: [Date]
+        if includeChart {
+            let start = period.start ?? document.transactions.first?.date ?? period.end
+            ends = cadence.bucketEnds(from: start, through: period.end)
+            report.points = ends.map { LedgerChartPoint(date: $0) }
+        } else {
+            ends = [period.end]
+        }
 
         var accounts: [String: LedgerTotals] = [:]
         var holdings: [String: Inventory] = [:]
@@ -156,15 +180,17 @@ enum LedgerReports {
                         for position in post.positions {
                             let holding = Holding(position)
                             holdings[post.account, default: [:]][holding, default: 0] += position.units.number
-                            if category != .equity { acrossBalanceSheet[holding, default: 0] += position.units.number }
+                            if includeChart && category != .equity { acrossBalanceSheet[holding, default: 0] += position.units.number }
                         }
                     }
                     guard inPeriod else { continue }
                     if isFlow, let category {
                         let value = positionsValue(post.positions, date: tx.date, mode: mode, prices: &prices)
                         accounts[post.account, default: .init()].add(value, factor: category.displaySign)
-                        if category == .income { report.points[bucket].income.add(value) }
-                        else { report.points[bucket].expenses.add(value) }
+                        if includeChart {
+                            if category == .income { report.points[bucket].income.add(value) }
+                            else { report.points[bucket].expenses.add(value) }
+                        }
                     }
                     if mode == .market && gainBasis == .lots && post.reducesLot, let quote = post.unitPrice {
                         realized.add(bookedGain(post.positions, at: quote, prices: &prices))
@@ -175,15 +201,24 @@ enum LedgerReports {
                     }
                 }
                 if inPeriod && (filter == nil || matching > 0) {
-                    // A filtered subtotal is useful for splits or where valuation changes the
-                    // amount; the postings themselves always display the actual signed units.
-                    let amounts = journalValue.amounts(preferred: nil)
-                    let summary = amounts.count == 1 && (matching > 1 || mode != .cost) ? amounts.first : nil
+                    // Filtered registers summarize only the postings matching the viewed account,
+                    // keeping natural Beancount posting signs while retaining the full transaction.
+                    let amounts = filter == nil ? [] : journalValue.amounts(preferred: nil)
+                    let summary = amounts.count == 1 ? amounts.first : nil
+                    let scopedTotals = filter == nil ? nil : journalValue
                     if report.journal.last?.date != tx.date { report.journal.append(.init(date: tx.date, rows: [])) }
-                    report.journal[report.journal.count - 1].rows.append(.init(transaction: tx, summary: summary))
+                    report.journal[report.journal.count - 1].rows.append(.init(transaction: tx, summary: summary, scopedTotals: scopedTotals))
                 }
             }
-            report.points[bucket].netWorth = inventoryValue(acrossBalanceSheet, date: end, mode: mode, prices: &prices)
+            if includeChart {
+                report.points[bucket].netWorth = inventoryValue(acrossBalanceSheet, date: end, mode: mode, prices: &prices)
+            }
+        }
+        let matchingAssertions = document.balanceAssertions.filter { assertion in
+            period.includes(assertion.date) && (filter.map { LedgerDocument.contains(assertion.account, in: $0) } ?? true)
+        }
+        if !matchingAssertions.isEmpty {
+            report.journal = mergeAssertions(matchingAssertions, into: report.journal)
         }
         report.journal.reverse()
         for i in report.journal.indices { report.journal[i].rows.reverse() }
@@ -246,6 +281,37 @@ enum LedgerReports {
         return report
     }
 
+    private static func mergeAssertions(_ assertions: [LedgerBalanceAssertion], into days: [LedgerJournalDay]) -> [LedgerJournalDay] {
+        var merged: [LedgerJournalDay] = []
+        merged.reserveCapacity(days.count + assertions.count)
+        var dayIndex = 0
+        var assertionIndex = 0
+        while dayIndex < days.count || assertionIndex < assertions.count {
+            if dayIndex < days.count && (assertionIndex >= assertions.count || days[dayIndex].date < assertions[assertionIndex].date) {
+                merged.append(days[dayIndex])
+                dayIndex += 1
+            } else if assertionIndex < assertions.count && (dayIndex >= days.count || assertions[assertionIndex].date < days[dayIndex].date) {
+                let date = assertions[assertionIndex].date
+                var group: [LedgerBalanceAssertion] = []
+                while assertionIndex < assertions.count && assertions[assertionIndex].date == date {
+                    group.append(assertions[assertionIndex])
+                    assertionIndex += 1
+                }
+                merged.append(.init(date: date, rows: [], assertions: group))
+            } else {
+                var day = days[dayIndex]
+                let date = day.date
+                while assertionIndex < assertions.count && assertions[assertionIndex].date == date {
+                    day.assertions.append(assertions[assertionIndex])
+                    assertionIndex += 1
+                }
+                merged.append(day)
+                dayIndex += 1
+            }
+        }
+        return merged
+    }
+
     private static func positionsValue(_ positions: [LedgerPosition], date: Date, mode: LedgerValueMode, prices: inout LedgerPriceBook) -> LedgerTotals {
         positions.reduce(into: LedgerTotals()) { total, position in
             let value = value(Holding(position), position.units.number, date: date, mode: mode, prices: &prices)
@@ -265,6 +331,7 @@ enum LedgerReports {
     private static func value(_ holding: Holding, _ qty: Decimal, date: Date, mode: LedgerValueMode, prices: inout LedgerPriceBook) -> LedgerAmount {
         let code = holding.currency
         let units = LedgerAmount(number: qty, currency: code)
+        if mode == .units { return units }
         let cost = holding.cost.map { LedgerAmount(number: qty * $0.rate.number, currency: $0.rate.currency) }
         if mode == .cost { return cost ?? units }
         if let destination = mode.currency, let rate = prices.rate(code, destination, on: date) {

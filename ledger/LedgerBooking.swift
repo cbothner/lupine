@@ -266,24 +266,39 @@ enum LedgerBooking {
                     LedgerDocument.contains(element.key, in: check.account) ? sum + element.value.values[desired.currency, default: 0] : sum
                 }
                 let difference = desired.number - actual
-                guard abs(difference) > tolerance else { continue }
-                let containsLots = costed.contains { LedgerDocument.contains($0.key, in: check.account) && $0.value.contains(desired.currency) }
-                if var pad = pads[check.account], !containsLots, pad.used.insert(desired.currency).inserted,
-                   !LedgerDocument.contains(pad.source, in: check.account) {
-                    pads[check.account] = pad
-                    let a = LedgerAmount(number: difference, currency: desired.currency)
-                    let b = LedgerAmount(number: -difference, currency: desired.currency)
-                    balances[check.account, default: .init()].add(a)
-                    balances[pad.source, default: .init()].add(b)
-                    generated.append(.init(id: "pad:\(pad.check.path):\(pad.check.line):\(desired.currency)", date: pad.check.date,
-                        flag: "P", payee: "", narration: "Balance adjustment", tags: [], postings: [
-                            .init(account: check.account, units: a, positions: [.init(units: a, cost: nil)]),
-                            .init(account: pad.source, units: b, positions: [.init(units: b, cost: nil)])
-                        ], source: nil))
-                } else {
-                    document.notices.append(.init(path: check.path, line: check.line, message:
-                        "\(check.account) has \(actual) \(desired.currency); expected \(desired.source)."))
+                var passed = true
+                var recordedActual: Decimal? = nil
+                if abs(difference) > tolerance {
+                    let containsLots = costed.contains { LedgerDocument.contains($0.key, in: check.account) && $0.value.contains(desired.currency) }
+                    if var pad = pads[check.account], !containsLots, pad.used.insert(desired.currency).inserted,
+                       !LedgerDocument.contains(pad.source, in: check.account) {
+                        pads[check.account] = pad
+                        let a = LedgerAmount(number: difference, currency: desired.currency)
+                        let b = LedgerAmount(number: -difference, currency: desired.currency)
+                        balances[check.account, default: .init()].add(a)
+                        balances[pad.source, default: .init()].add(b)
+                        generated.append(.init(id: "pad:\(pad.check.path):\(pad.check.line):\(desired.currency)", date: pad.check.date,
+                            flag: "P", payee: "", narration: "Balance adjustment", tags: [], postings: [
+                                .init(account: check.account, units: a, positions: [.init(units: a, cost: nil)]),
+                                .init(account: pad.source, units: b, positions: [.init(units: b, cost: nil)])
+                            ], source: nil))
+                    } else {
+                        passed = false
+                        recordedActual = actual
+                        document.notices.append(.init(path: check.path, line: check.line, message:
+                            "\(check.account) has \(actual) \(desired.currency); expected \(desired.source)."))
+                    }
                 }
+                document.balanceAssertions.append(.init(
+                    date: check.date,
+                    account: check.account,
+                    amount: desired,
+                    tolerance: explicit,
+                    passed: passed,
+                    actual: recordedActual,
+                    path: check.path,
+                    line: check.line
+                ))
             }
         }
         document.transactions.append(contentsOf: generated)

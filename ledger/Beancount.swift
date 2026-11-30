@@ -32,7 +32,7 @@ enum Beancount {
     private static let datePattern = try! NSRegularExpression(pattern: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#)
     private static let currencyPattern = try! NSRegularExpression(pattern: #"^[A-Z](?:[A-Z0-9'._-]*[A-Z0-9])?$"#)
     private static let numberToken = try! NSRegularExpression(pattern: #"^(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]*)?|^\.[0-9]+"#)
-    private static let flags: Set<String> = ["*", "!", "&", "?", "%", "P", "S", "T", "C", "U", "R", "M"]
+    private static let flags: Set<String> = ["*", "!", "&", "?", "%", "P", "S", "T", "C", "U", "R", "M", "X"]
 
     static func validAccount(_ text: String) -> Bool { matches(accountPattern, text) }
     static func validCurrency(_ text: String) -> Bool { matches(currencyPattern, text) }
@@ -165,9 +165,19 @@ enum Beancount {
                     result.checks.append(.init(date: date, account: name, kind: .balance(amount, tolerance: nil, places: places), path: path, line: lineNumber))
                 } else { warn(&result, path, lineNumber, "Invalid balance assertion.") }
             case "custom":
-                if applyCustom(body, date: date, metadata: followingMetadata(lines, after: index), to: &result.document) == false {
-                    warn(&result, path, lineNumber, "Invalid ACB directive.")
+                var end = index
+                var scan = index
+                while scan < lines.count, lines[scan].indented {
+                    if !clean(lines[scan].text).isEmpty { end = scan + 1 }
+                    scan += 1
                 }
+                let range = line.bytes.lowerBound ..< lines[end - 1].bytes.upperBound
+                let source = LedgerSource(path: path, line: lineNumber, bytes: range, original: data.subdata(in: range))
+                if let message = applyCustom(body, date: date, metadata: followingMetadata(lines, after: index),
+                                             source: source, to: &result.document) {
+                    warn(&result, path, lineNumber, message)
+                }
+                index = scan
             case "commodity", "event", "note", "document", "query": break
             default: warn(&result, path, lineNumber, "Unsupported directive: \(flag).")
             }
@@ -373,19 +383,29 @@ enum Beancount {
         }
     }
 
-    private static func applyCustom(_ body: String, date: Date, metadata: [String: String], to document: inout LedgerDocument) -> Bool {
-        guard let directive = takeString(body) else { return true }
+    private static func applyCustom(_ body: String, date: Date, metadata: [String: String], source: LedgerSource,
+                                    to document: inout LedgerDocument) -> String? {
+        guard let directive = takeString(body) else { return nil }
         switch directive.value {
         case "fava-option":
-            guard let key = takeString(directive.rest), let value = takeString(key.rest) else { return true }
+            guard let key = takeString(directive.rest), let value = takeString(key.rest) else { return nil }
             switch key.value.replacingOccurrences(of: "_", with: "-") {
             case "collapse-pattern": document.presentation.collapsePatterns.append(value.value)
             case "show-closed-accounts": document.presentation.showClosed = bool(value.value) ?? false
             case "locale": document.presentation.format.localeIdentifier = value.value
             default: break
             }
+        case "fava-extension":
+            if let ext = takeString(directive.rest), ext.value == "fava_envelope" {
+                document.budget.enabled = true
+                document.budget.extensionDate = LedgerYearMonth(date)
+            }
+        case "envelope":
+            return applyEnvelope(directive.rest, date: date, metadata: metadata, source: source, to: &document)
         case "acb-account":
-            guard let account = takeString(directive.rest), validAccount(account.value), account.rest.isEmpty else { return false }
+            guard let account = takeString(directive.rest), validAccount(account.value), account.rest.isEmpty else {
+                return "Invalid ACB directive."
+            }
             document.acb.accountRoots.insert(account.value)
         case "acb-residency":
             document.acb.residencyDates.insert(date)
@@ -393,17 +413,114 @@ enum Beancount {
             var account: String?
             var fields = directive.rest
             if directive.value == "acb-opening-value" {
-                guard let value = takeString(fields), validAccount(value.value) else { return false }
+                guard let value = takeString(fields), validAccount(value.value) else { return "Invalid ACB directive." }
                 account = value.value
                 fields = value.rest
             }
             guard let commodity = takeString(fields), validCurrency(commodity.value), let value = money(commodity.rest), value.number >= 0,
-                  account != nil || value.number > 0 else { return false }
+                  account != nil || value.number > 0 else { return "Invalid ACB directive." }
             document.acb.openingValues.append(.init(date: date, account: account, commodity: commodity.value, value: value,
                                                     observedQuantity: metadata["observed-quantity"].flatMap(decimal)))
         default: break
         }
-        return true
+        return nil
+    }
+
+    private static func applyEnvelope(_ rest: String, date: Date, metadata: [String: String], source: LedgerSource,
+                                      to document: inout LedgerDocument) -> String? {
+        guard let command = takeString(rest) else { return "Invalid envelope directive." }
+        document.budget.enabled = true
+        if !document.budget.files.contains(source.path) { document.budget.files.append(source.path) }
+        let month = LedgerYearMonth(date)
+        switch command.value {
+        case "start date":
+            guard let value = takeString(command.rest), value.rest.isEmpty, let start = LedgerYearMonth.parse(value.value) else {
+                return "Invalid envelope start date."
+            }
+            document.budget.startDate = start
+        case "months ahead":
+            let raw = takeString(command.rest).flatMap { $0.rest.isEmpty ? $0.value : nil } ?? command.rest
+            guard let count = Int(raw), count >= 0 else { return "Invalid envelope months ahead." }
+            document.budget.monthsAhead = count
+        case "budget account":
+            guard let pattern = takeString(command.rest), pattern.rest.isEmpty, validRegex(pattern.value) else {
+                return "Invalid envelope budget account pattern."
+            }
+            document.budget.budgetAccounts.append(pattern.value)
+        case "ignore":
+            guard let pattern = takeString(command.rest), pattern.rest.isEmpty, validRegex(pattern.value) else {
+                return "Invalid envelope ignore pattern."
+            }
+            document.budget.ignoreAccounts.append(pattern.value)
+        case "income account":
+            guard let pattern = takeString(command.rest), pattern.rest.isEmpty, validRegex(pattern.value) else {
+                return "Invalid envelope income account pattern."
+            }
+            document.budget.incomeAccounts.append(pattern.value)
+        case "mapping":
+            guard let pattern = takeString(command.rest), validRegex(pattern.value),
+                  let account = takeAccount(pattern.rest), account.rest.isEmpty else {
+                return "Invalid envelope mapping."
+            }
+            document.budget.mappings.append(.init(pattern: pattern.value, account: account.value))
+        case "currency":
+            guard let code = takeString(command.rest), code.rest.isEmpty, validCurrency(code.value) else {
+                return "Invalid envelope currency."
+            }
+            if !document.budget.currencies.contains(code.value) { document.budget.currencies.append(code.value) }
+        case "allow negative rollover":
+            guard let flag = bool(command.rest) else { return "Invalid envelope allow negative rollover." }
+            document.budget.allowNegativeRollover = flag
+        case "negative rollover":
+            if let value = takeString(command.rest), value.rest.isEmpty, value.value == "allow" {
+                document.budget.allowNegativeRollover = true
+            }
+        case "include starting balance":
+            guard let flag = bool(command.rest) else { return "Invalid envelope include starting balance." }
+            document.budget.includeStartingBalance = flag
+        case "allocate":
+            guard let account = takeAccount(command.rest), let amount = money(account.rest) else {
+                return "Invalid envelope allocation."
+            }
+            guard let repeatUntil = parseRepeatUntil(metadata) else { return "Invalid repeat-until metadata." }
+            document.budget.directives.append(.init(date: date, month: month, kind: .allocate(account: account.value, amount: amount),
+                                                    repeatUntil: repeatUntil.value, source: source))
+        case "allocate fill":
+            guard let pattern = takeString(command.rest), pattern.rest.isEmpty, validRegex(pattern.value) else {
+                return "Invalid envelope allocate fill."
+            }
+            guard let repeatUntil = parseRepeatUntil(metadata) else { return "Invalid repeat-until metadata." }
+            document.budget.directives.append(.init(date: date, month: month, kind: .allocateFill(pattern: pattern.value),
+                                                    repeatUntil: repeatUntil.value, source: source))
+        case "income override":
+            guard let amount = money(command.rest) else { return "Invalid envelope income override." }
+            guard let repeatUntil = parseRepeatUntil(metadata) else { return "Invalid repeat-until metadata." }
+            document.budget.directives.append(.init(date: date, month: month, kind: .incomeOverride(amount: amount),
+                                                    repeatUntil: repeatUntil.value, source: source))
+        default: break
+        }
+        return nil
+    }
+
+    private static func takeAccount(_ text: String) -> (value: String, rest: String)? {
+        if let quoted = takeString(text) {
+            return validAccount(quoted.value) ? quoted : nil
+        }
+        let parts = text.split(maxSplits: 1, whereSeparator: \.isWhitespace).map(String.init)
+        guard let account = parts.first, validAccount(account) else { return nil }
+        return (account, parts.count == 2 ? trim(parts[1]) : "")
+    }
+
+    private static func parseRepeatUntil(_ metadata: [String: String]) -> (value: LedgerBudgetRepeatEnd?, ok: Bool)? {
+        guard let raw = metadata["repeat-until"] else { return (nil, true) }
+        guard let token = takeString(raw), token.rest.isEmpty else { return nil }
+        if token.value == "forever" { return (.forever, true) }
+        guard let month = LedgerYearMonth.parse(token.value) else { return nil }
+        return (.month(month), true)
+    }
+
+    private static func validRegex(_ pattern: String) -> Bool {
+        (try? NSRegularExpression(pattern: "\\A(?:" + pattern + ")")) != nil
     }
 
     private static func followingMetadata(_ lines: [Line], after index: Int) -> [String: String] {

@@ -13,6 +13,7 @@ struct LedgerChecks {
         try check(demo.notices.isEmpty && demo.transactions.count == 201, "sample ledger books without notices")
         print("Ledger checks passed")
         try await LedgerStoreChecks.run()
+        try await LedgerBudgetChecks.run()
         LedgerPresentationChecks.run()
     }
 
@@ -126,6 +127,14 @@ struct LedgerChecks {
         try check(cost.sections[.assets]?.children.first(where: { $0.path == "Assets:Portfolio" })?.children.first?.totals.values == ["CAD": 120], "account tree keeps remaining costed lot")
         let market = LedgerReports.make(document: document, period: period, mode: .market, filter: nil)
         try check(market.netWorth.values == ["CAD": 1631, "EUR": 30, "CHF": 12], "market uses as-of price, not a future quote")
+        try check(LedgerValueMode.allCases == [.cost, .market, .units, .cad, .usd], "value mode order matches Cost, Market, Units, CAD, USD")
+        let units = LedgerReports.make(document: document, period: period, mode: .units, filter: "Assets:Portfolio")
+        try check(units.netWorth.values == ["CAD": 1481, "EUR": 30, "CHF": 12, "FUND": 1], "units mode keeps native commodity and currency quantities")
+        try check(units.account(at: "Assets:Portfolio:FUND")?.totals.values == ["FUND": 1] && units.comparison == nil, "units mode shows share count without cost/market valuation")
+        try check(units.journal.flatMap(\.rows).compactMap(\.summary) == [
+            LedgerAmount(number: -5, currency: "FUND"),
+            LedgerAmount(number: 2, currency: "FUND")
+        ], "units mode scoped register summarizes postings in native units")
         let cad = LedgerReports.make(document: document, period: period, mode: .cad, filter: nil)
         try check(cad.netWorth.values == ["CAD": 1706, "CHF": 12], "cross-currency rates and explicit unconverted currency")
         let usd = LedgerReports.make(document: document, period: period, mode: .usd, filter: nil)
@@ -420,6 +429,66 @@ struct LedgerChecks {
                   "entry from a specific open account keeps only that account")
         try check(LedgerDraft.initialPostings(in: document, context: "Expenses:Past", date: day).allSatisfy { $0.account == nil },
                   "a closed contextual account isn't preselected")
+
+        // Tag normalization, suggestions, edit pre-population, metadata preservation, and round-trip formatting.
+        try check(LedgerDraft.normalizeTag("vacation") == "#vacation" &&
+                  LedgerDraft.normalizeTag("#trip-2026") == "#trip-2026" &&
+                  LedgerDraft.normalizeTag("^inv_42") == "^inv_42" &&
+                  LedgerDraft.normalizeTag("  ") == nil &&
+                  LedgerDraft.normalizeTag("#") == nil &&
+                  LedgerDraft.normalizeTag("bad tag") == nil &&
+                  LedgerDraft.normalizeTag("bad;tag") == nil,
+                  "tag normalization enforces valid Beancount tag/link syntax")
+
+        let taggedDoc = SampleLedger.load(Data("""
+            option "operating_currency" "CAD"
+            2024-01-01 open Assets:Cash CAD,USD
+            2024-01-01 open Expenses:Travel CAD
+            2024-01-01 * "Airline" "Flight" #trip-2024 #work
+              Expenses:Travel  500.00 CAD
+              Assets:Cash  -500.00 CAD
+            2024-02-01 ! "Hotel" "Stay" #trip-2026 ^receipt-9
+              time: "18:30"
+              Expenses:Travel  13.33 CAD
+              Assets:Cash  -10 USD @ 1.3333 CAD
+            """.utf8))
+        try check(taggedDoc.notices.isEmpty, "tagged edit fixture books without notices")
+        let tagSuggestions = LedgerEntrySuggestions(document: taggedDoc)
+        try check(tagSuggestions.tagMatches("") == ["#trip-2026", "^receipt-9", "#trip-2024", "#work"],
+                  "recent tags preserve recency order")
+        try check(tagSuggestions.tagMatches("trip") == ["#trip-2026", "#trip-2024"] &&
+                  tagSuggestions.tagMatches("#work") == ["#work"],
+                  "tag search matches with or without leading #")
+
+        let hotel = try require(taggedDoc.transactions.last, "hotel transaction")
+        let draftPostings = LedgerDraft.postings(from: hotel, in: taggedDoc, decimalSeparator: ".")
+        try check(draftPostings.count == 2 &&
+                  draftPostings[0].account == "Expenses:Travel" && draftPostings[0].quantity == "13.33" && !draftPostings[0].negative &&
+                  draftPostings[1].account == "Assets:Cash" && draftPostings[1].quantity == "10" && draftPostings[1].negative &&
+                  draftPostings[1].currency == "USD" && draftPostings[1].annotation == "@ 1.3333 CAD",
+                  "edit pre-population preserves precision, signs, currencies, and price annotations")
+        try check(LedgerDraft.status(draftPostings, decimalSeparator: ".", booking: taggedDoc.booking) == .balanced,
+                  "tolerance-balanced FX transaction stays savable in edit form")
+        let meta = LedgerDraft.metadataLines(from: hotel.source)
+        try check(meta == ["  time: \"18:30\""], "header metadata lines are preserved on edit")
+        let formatted = try require(LedgerDraft.formatTransaction(
+            date: hotel.date,
+            flag: hotel.flag,
+            payee: hotel.payee,
+            memo: "Updated stay",
+            tags: hotel.tags + ["reimbursable", "#trip-2026"],
+            postings: draftPostings,
+            metadataLines: meta,
+            decimalSeparator: "."
+        ), "formatted edit transaction")
+        let reparsed = Beancount.parse(Data(formatted.utf8), path: "ledger.beancount")
+        try check(reparsed.document.notices.isEmpty && reparsed.document.transactions.count == 1,
+                  "formatted edited transaction parses cleanly")
+        let edited = reparsed.document.transactions[0]
+        try check(edited.flag == "!" && edited.payee == "Hotel" && edited.narration == "Updated stay" &&
+                  edited.tags == ["#trip-2026", "^receipt-9", "#reimbursable"] &&
+                  formatted.contains("  time: \"18:30\"\n"),
+                  "edit round-trip preserves flag, metadata, deduplicates tags, and appends new tag")
     }
 
     static func require<T>(_ value: T?, _ message: String) throws -> T {

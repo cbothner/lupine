@@ -10,11 +10,19 @@ struct LedgerEntrySuggestions {
         let path: String
         let readable: String
 
-        init(_ value: String, account: Bool = false) {
+        init(_ value: String, account: Bool = false, tag: Bool = false) {
             self.value = value
             path = LedgerEntrySuggestions.key(value)
-            primary = account ? LedgerEntrySuggestions.key(LedgerAccountNames.short(value)) : path
-            readable = account ? LedgerEntrySuggestions.key(LedgerAccountNames.breadcrumb(value)) : path
+            if account {
+                primary = LedgerEntrySuggestions.key(LedgerAccountNames.short(value))
+                readable = LedgerEntrySuggestions.key(LedgerAccountNames.breadcrumb(value))
+            } else if tag {
+                primary = LedgerEntrySuggestions.key(String(value.dropFirst()))
+                readable = primary
+            } else {
+                primary = path
+                readable = path
+            }
         }
 
         func rank(_ query: String, words: [Substring]) -> Int? {
@@ -28,6 +36,7 @@ struct LedgerEntrySuggestions {
 
     private let payees: [Name]
     private let accounts: [Name]
+    private let tags: [Name]
     private let accountDetails: [String: LedgerAccount]
 
     init(document: LedgerDocument) {
@@ -35,10 +44,15 @@ struct LedgerEntrySuggestions {
         var recentPayees: [Name] = []
         var seenAccounts: Set<String> = []
         var orderedAccounts: [String] = []
+        var seenTags: Set<String> = []
+        var recentTags: [Name] = []
         // Booked transactions are oldest first.
         for transaction in document.transactions.reversed() {
             let payee = transaction.payee.trimmingCharacters(in: .whitespacesAndNewlines)
             if !payee.isEmpty, seenPayees.insert(Self.key(payee)).inserted { recentPayees.append(Name(payee)) }
+            for tag in transaction.tags {
+                if seenTags.insert(Self.key(tag)).inserted { recentTags.append(Name(tag, tag: true)) }
+            }
             for posting in transaction.postings where document.accounts[posting.account] != nil {
                 if seenAccounts.insert(posting.account).inserted { orderedAccounts.append(posting.account) }
             }
@@ -47,11 +61,16 @@ struct LedgerEntrySuggestions {
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         payees = recentPayees
         accounts = orderedAccounts.map { Name($0, account: true) }
+        tags = recentTags
         accountDetails = document.accounts
     }
 
     func payeeMatches(_ text: String) -> [String] {
         Self.matches(payees, text: text)
+    }
+
+    func tagMatches(_ text: String) -> [String] {
+        Self.matches(tags, text: text)
     }
 
     func accountMatches(_ text: String, on date: Date) -> [String] {

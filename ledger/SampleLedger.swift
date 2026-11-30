@@ -6,10 +6,37 @@ enum SampleLedger {
         let month = cal.dateInterval(of: .month, for: today)!.start
         let origin = cal.date(byAdding: .month, value: -9, to: month)!
         let initial = LedgerDates.iso(origin)
+        let budgetOrigin = cal.date(byAdding: .month, value: -5, to: month)!
+        let budgetStart = LedgerDates.iso(budgetOrigin)
+        let budgetStartMonth = LedgerYearMonth(budgetOrigin).iso
         var lines = [
             "option \"operating_currency\" \"CAD\"",
             "\(initial) custom \"acb-account\" \"Assets:Investments\"",
             "\(initial) custom \"fava-option\" \"collapse-pattern\" \"^Equity$\"",
+            "\(initial) custom \"fava-extension\" \"fava_envelope\" \"{}\"",
+            """
+            \(budgetStart) custom "envelope" "start date" "\(budgetStartMonth)"
+            \(budgetStart) custom "envelope" "months ahead" "1"
+            \(budgetStart) custom "envelope" "allow negative rollover" TRUE
+            \(budgetStart) custom "envelope" "budget account" "^Assets:Chequing$"
+            \(budgetStart) custom "envelope" "budget account" "^Liabilities:CreditCard$"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Housing:Rent 2150.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Housing:Utilities 100.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Food:Groceries 650.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Food:Dining 225.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Transport 140.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Health 75.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate" Expenses:Subscriptions 25.00 CAD
+              repeat-until: "forever"
+            \(budgetStart) custom "envelope" "allocate fill" "^Expenses:Shopping$"
+              repeat-until: "forever"
+            """,
             "\(initial) open Assets:Chequing CAD", "\(initial) open Assets:Savings CAD",
             "\(initial) open Assets:Investments:Brokerage VEQT", "\(initial) open Liabilities:CreditCard CAD",
             "\(initial) open Equity:OpeningBalances CAD", "\(initial) open Income:Employment CAD",
@@ -60,6 +87,15 @@ enum SampleLedger {
             entry(day(25), "Transit", "Fare", "Expenses:Transport", card, "22.80")
             entry(day(27), "Meridian", "Savings interest", "Assets:Savings", "Income:Interest", "\(38 + offset).60")
             entry(day(28), "Little Fern", "Lunch", "Expenses:Food:Dining", card, "42.53")
+            if offset == 8 {
+                lines.append("\(LedgerDates.iso(day(2))) balance Assets:Investments:Brokerage 415 VEQT")
+            } else if offset == 9 {
+                lines.append("""
+                    \(LedgerDates.iso(day(1))) balance Assets:Chequing 48333.66 CAD
+                    \(LedgerDates.iso(day(1))) balance Assets:Savings 13183.40 CAD
+                    \(LedgerDates.iso(day(1))) balance Liabilities:CreditCard -4349.34 CAD
+                    """)
+            }
         }
         return Data((lines.joined(separator: "\n\n") + "\n").utf8)
     }

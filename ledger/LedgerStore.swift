@@ -184,9 +184,15 @@ final class LedgerStore {
         defer { isBusy = false }
         do {
             if let folder {
+                let effectiveChange: LedgerFiles.Change
+                if case .editBudget(let edit, nil) = change {
+                    effectiveChange = .editBudget(edit, expectedHash: snapshot?.fingerprint[edit.path])
+                } else {
+                    effectiveChange = change
+                }
                 let save = operations.save
                 let loaded = try await Task.detached(priority: .userInitiated) {
-                    try save(change, folder, before)
+                    try save(effectiveChange, folder, before)
                 }.value
                 snapshot = loaded
                 publish(loaded.document)
@@ -206,6 +212,17 @@ final class LedgerStore {
     nonisolated private static func saveSample(_ change: LedgerFiles.Change, bytes: Data,
                                                document: LedgerDocument) throws -> (Data, LedgerDocument) {
         // The sample is intentionally transient, including edits.
+        if case .editBudget(let edit, _) = change {
+            let output = try LedgerBudgetEditor.apply(edit, to: bytes, format: document.presentation.format)
+            let updated = SampleLedger.load(output)
+            if updated.notices.count > document.notices.count, let issue = updated.notices.last {
+                throw LedgerFileError(issue.message)
+            }
+            let checkDate = max(LedgerDates.calendar.startOfDay(for: .now), edit.month.firstDay)
+            let errors = LedgerBudget.build(document: updated, today: checkDate).errors
+            if let first = errors.first { throw LedgerFileError(first) }
+            return (output, updated)
+        }
         var bytes = bytes
         let entry: String
         let changedLine: Int
@@ -221,6 +238,8 @@ final class LedgerStore {
             entry = text.trimmingCharacters(in: .newlines)
             changedLine = source.line
             bytes.replaceSubrange(source.bytes, with: (entry + (source.original.last == 10 ? "\n" : "")).utf8)
+        case .editBudget:
+            preconditionFailure("Handled above")
         }
         let isolated = Beancount.parse(Data(entry.utf8), path: document.root)
         guard isolated.document.notices.isEmpty, isolated.document.transactions.count == 1,

@@ -91,8 +91,24 @@ struct LedgerPresentationChecks {
         precondition(converted.account(at: path)?.totals.values == ["CAD": 118],
                      "Account lookup keeps the report's existing valuation")
         let convertedRows = converted.journal.flatMap(\.rows)
-        precondition(scopedRows[1].summary == nil && convertedRows[1].summary == LedgerAmount(number: -7, currency: "CAD"),
-                     "Mixed-currency cost has no single summary; conversion summarizes only matching postings")
+        precondition(scopedRows[0].summary == LedgerAmount(number: 5, currency: "CAD") &&
+                     scopedRows[2].summary == LedgerAmount(number: 30, currency: "CAD") &&
+                     scopedRows[1].summary == nil &&
+                     scopedRows[1].scopedTotals?.values == ["CAD": -15, "USD": 4] &&
+                     convertedRows[1].summary == LedgerAmount(number: -7, currency: "CAD"),
+                     "Filtered rows carry exact signed leg totals; mixed-currency cost keeps summary nil with scopedTotals populated")
+
+        let incomeScoped = LedgerReports.make(document: document, period: period, mode: .cost, filter: "Income:Work")
+        precondition(incomeScoped.journal.flatMap(\.rows).compactMap(\.summary) == [
+            LedgerAmount(number: -5, currency: "CAD"),
+            LedgerAmount(number: -700, currency: "CAD"),
+            LedgerAmount(number: -30, currency: "CAD")
+        ], "Income register rows carry negative leg totals matching the account sign")
+
+        let expenseScoped = LedgerReports.make(document: document, period: period, mode: .cost, filter: "Expenses:Food")
+        precondition(expenseScoped.journal.flatMap(\.rows).compactMap(\.summary) == [
+            LedgerAmount(number: 15, currency: "CAD")
+        ], "Expense register rows carry only the expense leg total with positive sign")
         let original = document.transactions.first { $0.narration == "Signed split" }!
         for row in [scopedRows[1], convertedRows[1]] {
             let transaction = row.transaction
@@ -111,7 +127,98 @@ struct LedgerPresentationChecks {
                          "Journal rows retain the original transaction payload rather than projected postings")
         }
         print("Account query presentation checks passed")
+        balanceAssertionRegisterChecks()
         transactionSummaries()
+    }
+
+    private static func balanceAssertionRegisterChecks() {
+        let document = SampleLedger.load(Data("""
+            option "operating_currency" "CAD"
+            2025-01-01 open Assets:Wallet
+            2025-01-01 open Assets:Wallet:Cash
+            2025-01-01 open Assets:WalletExtra
+            2025-01-01 open Assets:Savings
+            2025-01-01 open Income:Work
+            2025-01-01 open Equity:Opening
+            2025-01-01 price USD 2 CAD
+
+            2025-01-15 * "Initial deposit"
+              Assets:Wallet  100.00 CAD
+              Income:Work  -100.00 CAD
+
+            2025-01-15 * "USD deposit"
+              Assets:Wallet:Cash  10.00 USD
+              Equity:Opening  -10.00 USD
+
+            2025-01-20 balance Assets:Wallet:Cash 10.00 USD
+
+            2025-02-01 balance Assets:Wallet 100.00 CAD
+            2025-02-01 balance Assets:Wallet:Cash 10.00 ~ 0.05 USD
+            2025-02-01 balance Assets:WalletExtra 0.00 CAD
+            2025-02-01 * "Same-day spending"
+              Assets:Wallet  -25.00 CAD
+              Equity:Opening  25.00 CAD
+
+            2025-02-10 balance Assets:Savings 500.00 CAD
+            2025-03-05 balance Assets:Wallet 75.00 CAD
+            """.utf8))
+        precondition(document.notices.count == 1 && document.balanceAssertions.count == 6,
+                     "Document records all balance assertions including failures")
+        let failed = document.balanceAssertions.first { $0.account == "Assets:Savings" }
+        precondition(failed?.passed == false && failed?.actual == 0 && failed?.amount == LedgerAmount(number: 500, currency: "CAD"),
+                     "Failed balance assertion records mismatch and actual balance")
+
+        let period = LedgerPeriod(start: LedgerDates.parse("2025-02-01"), end: LedgerDates.parse("2025-02-28")!)
+        let journal = LedgerReports.make(document: document, period: period, mode: .cad, filter: nil)
+        precondition(journal.journal.map(\.date) == [
+            LedgerDates.parse("2025-02-10")!,
+            LedgerDates.parse("2025-02-01")!
+        ], "Journal includes assertion-only days and mixed days in reverse-chronological order")
+        precondition(journal.journal[0].rows.isEmpty && journal.journal[0].assertions.map(\.account) == ["Assets:Savings"],
+                     "Assertion-only day renders assertions with empty transaction rows")
+        precondition(journal.journal[1].rows.map { $0.transaction.narration } == ["Same-day spending"],
+                     "Mixed day retains transactions above start-of-day assertions")
+        precondition(journal.journal[1].assertions.map(\.account) == [
+            "Assets:Wallet", "Assets:Wallet:Cash", "Assets:WalletExtra"
+        ], "Same-day adjacent balance assertions preserve source order")
+        precondition(journal.journal[1].assertions[1].amount == LedgerAmount(number: 10, currency: "USD") &&
+                     journal.journal[1].assertions[1].tolerance == Decimal(string: "0.05"),
+                     "Converted report keeps balance assertions in their exact asserted currency and tolerance")
+
+        let scoped = LedgerReports.make(document: document, period: period, mode: .cost, filter: "Assets:Wallet")
+        precondition(scoped.journal.map(\.date) == [LedgerDates.parse("2025-02-01")!],
+                     "Scoped register excludes unrelated accounts and out-of-period assertions")
+        precondition(scoped.journal[0].assertions.map(\.account) == ["Assets:Wallet", "Assets:Wallet:Cash"],
+                     "Scoped register includes parent and descendant assertions, excluding prefix siblings")
+
+        // Unbounded journal includes all transactions and assertions across all dates.
+        let unboundedJournal = LedgerReports.journal(document: document)
+        precondition(unboundedJournal.map(\.date) == [
+            LedgerDates.parse("2025-03-05")!,
+            LedgerDates.parse("2025-02-10")!,
+            LedgerDates.parse("2025-02-01")!,
+            LedgerDates.parse("2025-01-20")!,
+            LedgerDates.parse("2025-01-15")!
+        ], "Unbounded journal includes all historical and latest transactions and assertions")
+
+        // Unbounded balance account query (start: nil) with includeChart: false matches balance as of end
+        // while including all prior activity and assertions back to the account's beginning.
+        let unboundedWallet = LedgerReports.make(
+            document: document,
+            period: LedgerPeriod(start: nil, end: LedgerDates.parse("2025-02-28")!),
+            mode: .cost,
+            filter: "Assets:Wallet",
+            includeChart: false
+        )
+        precondition(unboundedWallet.points.isEmpty &&
+                     unboundedWallet.account(at: "Assets:Wallet")?.totals.values == scoped.account(at: "Assets:Wallet")?.totals.values,
+                     "Chartless unbounded balance account report matches exact account balance as of end")
+        precondition(unboundedWallet.journal.map(\.date) == [
+            LedgerDates.parse("2025-02-01")!,
+            LedgerDates.parse("2025-01-20")!,
+            LedgerDates.parse("2025-01-15")!
+        ], "Unbounded balance account register scrolls back through all prior activity and assertions")
+        print("Balance assertion register checks passed")
     }
 
     private static func transactionSummaries() {

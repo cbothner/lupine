@@ -20,6 +20,7 @@ enum LedgerStyle {
 
     static let positive = adaptive(0x266E4C, 0x67BE8F)
     static let mint = adaptive(0xE7F4ED, 0x172C21)
+    static let balanceAccent = adaptive(0x16C653, 0x2EE66D)
 
     static let clay = adaptive(0xB1463A, 0xE28276)
     static let peach = adaptive(0xFAEAE8, 0x331D1B)
