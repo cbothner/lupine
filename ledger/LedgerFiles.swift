@@ -27,6 +27,7 @@ enum LedgerFiles {
         case append(path: String, text: String)
         case replace(source: LedgerSource, text: String)
         case editBudget(LedgerBudgetEdit, expectedHash: Data? = nil)
+        case appendPrices(path: String, lines: [String])
     }
 
     static func load(folder: URL) throws -> LedgerDocument {
@@ -78,13 +79,16 @@ enum LedgerFiles {
             if case .editBudget(let edit, let expectedHash) = change {
                 return try saveBudget(edit, expectedHash: expectedHash, in: folder, document: document, requireComplete: requireComplete)
             }
+            if case .appendPrices(let path, let lines) = change {
+                return try savePrices(path: path, lines: lines, in: folder, document: document, requireComplete: requireComplete)
+            }
             let path: String
             let text: String
             let original: LedgerSource?
             switch change {
             case .append(let file, let entry): (path, text, original) = (file, entry, nil)
             case .replace(let source, let entry): (path, text, original) = (source.path, entry, source)
-            case .editBudget: preconditionFailure("Handled above")
+            case .editBudget, .appendPrices: preconditionFailure("Handled above")
             }
             guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
             let target = folder.appendingPathComponent(path, isDirectory: false)
@@ -132,6 +136,50 @@ enum LedgerFiles {
             try writeVerified(output, matching: snapshot, to: target, inside: folder)
             return loaded
         }
+    }
+
+    private static func savePrices(path: String, lines: [String], in folder: URL,
+                                   document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+        struct PriceKey: Hashable {
+            var date: Date
+            var currency: String
+            var quote: String
+        }
+        guard document.files.contains(path) else { throw LedgerFileError("This prices file is no longer in the ledger.") }
+        let target = folder.appendingPathComponent(path, isDirectory: false)
+        guard inside(target, folder: folder) else { throw LedgerFileError("The prices file is outside the selected folder.") }
+        var validated: [(key: PriceKey, line: String)] = []
+        for raw in lines {
+            let clean = raw.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
+            guard !clean.isEmpty, !clean.contains("\n"), !clean.contains("\0") else {
+                throw LedgerFileError("Invalid price directive.")
+            }
+            let parsed = Beancount.parse(Data(clean.utf8), path: path)
+            guard parsed.document.notices.isEmpty, parsed.document.transactions.isEmpty,
+                  parsed.document.prices.count == 1, let price = parsed.document.prices.first else {
+                throw LedgerFileError("Invalid price directive.")
+            }
+            validated.append((PriceKey(date: price.date, currency: price.currency, quote: price.quote.currency), clean))
+        }
+        let snapshot = try read(target)
+        var existingKeys = Set(Beancount.parse(snapshot, path: path).document.prices.map {
+            PriceKey(date: $0.date, currency: $0.currency, quote: $0.quote.currency)
+        })
+        var toAppend: [String] = []
+        for item in validated where existingKeys.insert(item.key).inserted {
+            toAppend.append(item.line)
+        }
+        if toAppend.isEmpty {
+            return try loadDocument(in: folder, requireComplete: requireComplete)
+        }
+        let newline = snapshot.range(of: Data([13, 10])) != nil ? "\r\n" : "\n"
+        let prefix = snapshot.isEmpty || snapshot.last == 10 ? "" : newline
+        var output = snapshot
+        output.append(contentsOf: (prefix + toAppend.joined(separator: newline) + newline).utf8)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        try rejectNewNotices(before: document, after: loaded.document)
+        try writeVerified(output, matching: snapshot, to: target, inside: folder)
+        return loaded
     }
 
     private static func saveBudget(_ edit: LedgerBudgetEdit, expectedHash: Data?, in folder: URL,
@@ -225,6 +273,11 @@ enum LedgerFiles {
                 document.files.append(path)
                 document.transactions += parsed.document.transactions
                 document.prices += parsed.document.prices
+                for file in parsed.document.priceFiles where !document.priceFiles.contains(file) {
+                    document.priceFiles.append(file)
+                }
+                document.commodityPrices.merge(parsed.document.commodityPrices) { _, newer in newer }
+                document.datedEntries.formUnion(parsed.document.datedEntries)
                 document.notices += parsed.document.notices
                 checks += parsed.checks
                 for (name, account) in parsed.document.accounts {

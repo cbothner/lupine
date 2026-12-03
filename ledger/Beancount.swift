@@ -119,6 +119,7 @@ enum Beancount {
                     }
                 }
                 if valid {
+                    result.document.datedEntries.insert(date)
                     result.document.transactions.append(.init(id: "\(path):\(lineNumber)", date: date,
                         flag: flag == "txn" ? "*" : flag, payee: header.payee, narration: header.narration,
                         tags: header.tags, postings: postings, source: source))
@@ -134,6 +135,7 @@ enum Beancount {
             switch flag {
             case "open", "close":
                 guard validAccount(name) else { warn(&result, path, lineNumber, "Invalid account."); continue }
+                result.document.datedEntries.insert(date)
                 var account = result.document.accounts[name] ?? LedgerAccount(name: name)
                 if flag == "open" {
                     account.opened = date
@@ -148,10 +150,13 @@ enum Beancount {
                 result.document.accounts[name] = account
             case "price":
                 if validCurrency(name), let quote = money(rest), quote.number >= 0 {
+                    result.document.datedEntries.insert(date)
                     result.document.prices.append(.init(date: date, currency: name, quote: quote))
+                    if !result.document.priceFiles.contains(path) { result.document.priceFiles.append(path) }
                 } else { warn(&result, path, lineNumber, "Invalid price.") }
             case "pad":
                 if validAccount(name), validAccount(rest) {
+                    result.document.datedEntries.insert(date)
                     result.checks.append(.init(date: date, account: name, kind: .pad(source: rest), path: path, line: lineNumber))
                     for account in [name, rest] where result.document.accounts[account] == nil {
                         result.document.accounts[account] = LedgerAccount(name: account)
@@ -160,8 +165,10 @@ enum Beancount {
             case "balance":
                 let parts = rest.split(separator: "~", maxSplits: 1, omittingEmptySubsequences: false).map { trim(String($0)) }
                 if validAccount(name), parts.count == 2, let tolerance = money(parts[1]), let number = decimal(parts[0]), tolerance.number >= 0 {
+                    result.document.datedEntries.insert(date)
                     result.checks.append(.init(date: date, account: name, kind: .balance(.init(number: number, currency: tolerance.currency), tolerance: tolerance.number, places: 0), path: path, line: lineNumber))
                 } else if validAccount(name), let (amount, places) = measuredMoney(rest) {
+                    result.document.datedEntries.insert(date)
                     result.checks.append(.init(date: date, account: name, kind: .balance(amount, tolerance: nil, places: places), path: path, line: lineNumber))
                 } else { warn(&result, path, lineNumber, "Invalid balance assertion.") }
             case "custom":
@@ -173,12 +180,26 @@ enum Beancount {
                 }
                 let range = line.bytes.lowerBound ..< lines[end - 1].bytes.upperBound
                 let source = LedgerSource(path: path, line: lineNumber, bytes: range, original: data.subdata(in: range))
+                let directiveName = takeString(body)?.value
+                if directiveName != "fava-option" && directiveName != "fava-extension" {
+                    result.document.datedEntries.insert(date)
+                }
                 if let message = applyCustom(body, date: date, metadata: followingMetadata(lines, after: index),
                                              source: source, to: &result.document) {
                     warn(&result, path, lineNumber, message)
                 }
                 index = scan
-            case "commodity", "event", "note", "document", "query": break
+            case "commodity":
+                if validCurrency(name) {
+                    result.document.datedEntries.insert(date)
+                    let metadata = followingMetadata(lines, after: index)
+                    if let raw = metadata["price"], let spec = takeString(raw)?.value {
+                        let sources = parsePriceSources(spec)
+                        if !sources.isEmpty { result.document.commodityPrices[name] = sources }
+                    }
+                }
+            case "event", "note", "document", "query":
+                result.document.datedEntries.insert(date)
             default: warn(&result, path, lineNumber, "Unsupported directive: \(flag).")
             }
         }
@@ -533,6 +554,28 @@ enum Beancount {
             }
         }
         return output
+    }
+
+    static func parsePriceSources(_ text: String) -> [LedgerPriceSource] {
+        var result: [LedgerPriceSource] = []
+        for entry in text.split(whereSeparator: \.isWhitespace) {
+            guard let colon = entry.firstIndex(of: ":") else { continue }
+            let quote = String(entry[..<colon])
+            let sourceList = entry[entry.index(after: colon)...]
+            guard validCurrency(quote), !sourceList.isEmpty else { continue }
+            for rawSource in sourceList.split(separator: ",") {
+                var token = rawSource[...]
+                let invert = token.first == "^"
+                if invert { token = token.dropFirst() }
+                guard let slash = token.firstIndex(of: "/") else { continue }
+                let module = String(token[..<slash])
+                let ticker = String(token[token.index(after: slash)...])
+                guard !module.isEmpty, !ticker.isEmpty else { continue }
+                let provider = (module.split(separator: ".").last.map(String.init) ?? module).lowercased()
+                result.append(.init(quoteCurrency: quote, provider: provider, ticker: ticker, invert: invert))
+            }
+        }
+        return result
     }
 
     private static func bool(_ text: String) -> Bool? {

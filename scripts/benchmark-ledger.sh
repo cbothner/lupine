@@ -24,7 +24,7 @@ xcrun swiftc --version
 xcrun swiftc -O -swift-version 5 -o "$work/benchmark-ledger" \
   "$source/ledger/LedgerModels.swift" "$source/ledger/Beancount.swift" \
   "$source/ledger/LedgerBooking.swift" "$source/ledger/LedgerReports.swift" \
-  "$source/ledger/LedgerPriceBook.swift" "$source/ledger/LedgerACB.swift" \
+  "$source/ledger/LedgerPriceBook.swift" "$source/ledger/LedgerPriceUpdater.swift" "$source/ledger/LedgerACB.swift" \
   "$source/ledger/LedgerBudget.swift" "$source/ledger/LedgerBudgetEditor.swift" \
   "$source/ledger/LedgerDraft.swift" "$source/ledger/LedgerFiles.swift" \
   "$source/ledger/SampleLedger.swift" "$source/ledger/LedgerStore.swift" "$harness"

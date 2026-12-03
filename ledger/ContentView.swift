@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import OSLog
 
 struct ContentView: View {
     enum Tab: String, CaseIterable, Identifiable {
@@ -40,6 +41,8 @@ struct ContentView: View {
     @State private var statementChartCurrency: String?
     @State private var budgetMonth: LedgerYearMonth?
     @State private var budgetCurrency: String?
+    @State private var priceUpdateTask: Task<Void, Never>?
+    @State private var priceUpdateSourceID: Int?
     private let previewSample: Bool
 
     init(tab: Tab = .income, previewSample: Bool = false) {
@@ -86,6 +89,9 @@ struct ContentView: View {
             statementChartCurrency = nil
             budgetMonth = nil
             budgetCurrency = nil
+            priceUpdateTask?.cancel()
+            priceUpdateTask = nil
+            priceUpdateSourceID = nil
         }
         .background(LedgerStyle.background.ignoresSafeArea())
         .foregroundStyle(LedgerStyle.ink)
@@ -104,13 +110,59 @@ struct ContentView: View {
             else { await store.restore() }
         }
         .onChange(of: store.revision) { _, _ in
-            guard store.document != nil, acbSelection?.source != store.sourceID else { return }
-            acbSelection = (store.sourceID, acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) })
+            if store.document != nil, acbSelection?.source != store.sourceID {
+                acbSelection = (store.sourceID, acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) })
+            }
+            schedulePriceUpdateIfNeeded()
+        }
+        .onChange(of: store.folder) { _, _ in
+            schedulePriceUpdateIfNeeded()
+        }
+        .onChange(of: store.state) { _, state in
+            if state == .ready { schedulePriceUpdateIfNeeded() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 today = LedgerDates.calendar.startOfDay(for: .now)
-                Task { await store.refresh() }
+                Task {
+                    await store.refresh()
+                    schedulePriceUpdateIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func schedulePriceUpdateIfNeeded() {
+        guard !previewSample, !store.isSample,
+              let folder = store.folder,
+              let document = store.document,
+              store.state == .ready else { return }
+        if priceUpdateTask != nil, priceUpdateSourceID == store.sourceID { return }
+        let updateDay = today
+        guard LedgerPriceUpdater.shouldRun(for: folder, today: updateDay) else { return }
+        let sourceID = store.sourceID
+        priceUpdateTask?.cancel()
+        priceUpdateSourceID = sourceID
+        priceUpdateTask = Task {
+            defer {
+                if priceUpdateSourceID == sourceID {
+                    priceUpdateTask = nil
+                    priceUpdateSourceID = nil
+                }
+            }
+            let result = await Task.detached(priority: .utility) {
+                await LedgerPriceUpdater.fetchUpdates(document: document, today: updateDay)
+            }.value
+            guard !Task.isCancelled, store.sourceID == sourceID else { return }
+            var wrote = true
+            if !result.lines.isEmpty {
+                wrote = await store.applySilentPriceUpdate(path: result.targetFile, lines: result.lines, expectedSourceID: sourceID)
+            }
+            if wrote && !result.hadTransientFailure {
+                LedgerPriceUpdater.markRan(for: folder, today: updateDay)
+                LedgerPriceUpdater.logger.notice("Marked daily price update complete for \(LedgerDates.iso(updateDay), privacy: .public)")
+            } else {
+                LedgerPriceUpdater.logger.warning("Not marking daily price update complete (wrote=\(wrote), transientFailure=\(result.hadTransientFailure)); will retry on next open")
             }
         }
     }

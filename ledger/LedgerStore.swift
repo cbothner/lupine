@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OSLog
 
 @MainActor @Observable
 final class LedgerStore {
@@ -209,6 +210,41 @@ final class LedgerStore {
         }
     }
 
+    /// Appends freshly fetched market prices in the background without interrupting UI state or surfacing errors.
+    func applySilentPriceUpdate(path: String, lines: [String], expectedSourceID: Int) async -> Bool {
+        guard !lines.isEmpty else { return true }
+        for _ in 0..<25 where isBusy && sourceID == expectedSourceID {
+            try? await Task.sleep(for: .milliseconds(200))
+            if Task.isCancelled { return false }
+        }
+        guard sourceID == expectedSourceID, !isBusy, state == .ready, !isSample,
+              let folder, let before = document else {
+            LedgerPriceUpdater.logger.warning("Skipped silent price write: store not ready or source changed")
+            return false
+        }
+        let beforeFingerprint = snapshot?.fingerprint
+        let save = operations.save
+        do {
+            LedgerPriceUpdater.logger.notice("Appending \(lines.count) price lines to \(path, privacy: .public)")
+            let loaded = try await Task.detached(priority: .utility) {
+                try save(.appendPrices(path: path, lines: lines), folder, before)
+            }.value
+            guard sourceID == expectedSourceID else { return false }
+            let changed = snapshot?.fingerprint != loaded.fingerprint
+            if !isBusy && snapshot?.fingerprint == beforeFingerprint {
+                if changed { publish(loaded.document) }
+                snapshot = loaded
+            } else if !isBusy {
+                await refresh()
+            }
+            LedgerPriceUpdater.logger.notice("Silent price write finished (changed=\(changed), total prices=\(loaded.document.prices.count))")
+            return true
+        } catch {
+            LedgerPriceUpdater.logger.error("Silent price write failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     nonisolated private static func saveSample(_ change: LedgerFiles.Change, bytes: Data,
                                                document: LedgerDocument) throws -> (Data, LedgerDocument) {
         // The sample is intentionally transient, including edits.
@@ -222,6 +258,12 @@ final class LedgerStore {
             let errors = LedgerBudget.build(document: updated, today: checkDate).errors
             if let first = errors.first { throw LedgerFileError(first) }
             return (output, updated)
+        }
+        if case .appendPrices(_, let lines) = change {
+            var bytes = bytes
+            let prefix = bytes.isEmpty || bytes.last == 10 ? "" : "\n"
+            bytes.append(contentsOf: (prefix + lines.joined(separator: "\n") + "\n").utf8)
+            return (bytes, SampleLedger.load(bytes))
         }
         var bytes = bytes
         let entry: String
@@ -238,7 +280,7 @@ final class LedgerStore {
             entry = text.trimmingCharacters(in: .newlines)
             changedLine = source.line
             bytes.replaceSubrange(source.bytes, with: (entry + (source.original.last == 10 ? "\n" : "")).utf8)
-        case .editBudget:
+        case .editBudget, .appendPrices:
             preconditionFailure("Handled above")
         }
         let isolated = Beancount.parse(Data(entry.utf8), path: document.root)

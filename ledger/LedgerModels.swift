@@ -202,6 +202,13 @@ struct LedgerPrice: Sendable {
     var implicit = false
 }
 
+struct LedgerPriceSource: Hashable, Sendable {
+    var quoteCurrency: String
+    var provider: String
+    var ticker: String
+    var invert = false
+}
+
 struct LedgerAccount: Sendable {
     var name: String
     var opened: Date? = nil
@@ -446,6 +453,9 @@ struct LedgerDocument: Sendable {
     var transactions: [LedgerTransaction] = []
     var balanceAssertions: [LedgerBalanceAssertion] = []
     var prices: [LedgerPrice] = []
+    var priceFiles: [String] = []
+    var commodityPrices: [String: [LedgerPriceSource]] = [:]
+    var datedEntries: Set<Date> = []
     var accounts: [String: LedgerAccount] = [:]
     var operatingCurrencies: [String] = []
     var roots: [LedgerCategory: String] = [:]

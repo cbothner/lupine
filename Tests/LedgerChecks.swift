@@ -8,6 +8,7 @@ struct LedgerChecks {
         try additionalFeatures()
         try chartBuckets()
         try transactionEntry()
+        try await priceUpdates()
         let today = LedgerDates.parse("2025-11-28")!
         let demo = SampleLedger.load(SampleLedger.text(today: today))
         try check(demo.notices.isEmpty && demo.transactions.count == 201, "sample ledger books without notices")
@@ -489,6 +490,185 @@ struct LedgerChecks {
                   edited.tags == ["#trip-2026", "^receipt-9", "#reimbursable"] &&
                   formatted.contains("  time: \"18:30\"\n"),
                   "edit round-trip preserves flag, metadata, deduplicates tags, and appends new tag")
+    }
+
+    @MainActor static func priceUpdates() async throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-prices-\(UUID().uuidString)")
+        let suite = "LedgerPriceChecks.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: workspace)
+        }
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+
+        let rootText = """
+            option "operating_currency" "CAD"
+            2000-01-01 custom "fava-option" "locale" "en_US"
+            include "commodities.beancount"
+            include "prices.beancount"
+
+            2025-01-01 open Assets:Cash CAD,USD
+            2025-01-01 open Assets:Broker VTI,VGRO,SHOP,SOLD,SHOP.UNVEST
+            2025-01-01 open Equity:Opening
+
+            2025-01-05 * "Funding"
+              Assets:Cash  5000 CAD
+              Assets:Cash  2000 USD
+              Equity:Opening
+
+            2025-01-10 * "Buy active holdings"
+              Assets:Broker  10 VTI {250.00 USD}
+              Assets:Broker  20 VGRO {35.00 CAD}
+              Assets:Broker  5 SHOP {100.00 USD}
+              Assets:Broker  10 SOLD {20.00 USD}
+              Assets:Broker  10 SHOP.UNVEST {0 CAD}
+              Equity:Opening
+
+            2025-01-15 * "Sell all SOLD"
+              Assets:Broker  -10 SOLD {20.00 USD} @ 25.00 USD
+              Assets:Cash  250.00 USD
+              Equity:Opening
+
+            2026-11-29 * "Weekend coffee"
+              Assets:Cash  -5 CAD
+              Equity:Opening  5 CAD
+            """
+        let commoditiesText = """
+            2020-01-01 commodity CAD
+              price: "USD:yahoo/CADUSD=X"
+            2020-01-01 commodity USD
+              price: "CAD:yahoo/CAD=X"
+            2020-01-01 commodity VTI
+              price: "USD:yahoo/VTI"
+            2020-01-01 commodity VGRO
+              price: "CAD:beanprice.sources.yahoo/VGRO.TO"
+            2020-01-01 commodity SHOP
+              price: "CAD:yahoo/SHOP.TO"
+              price: "USD:yahoo/SHOP"
+            2020-01-01 commodity SOLD
+              price: "USD:yahoo/SOLD"
+            2020-01-01 commodity SHOP.UNVEST
+              name: "Unvested"
+            """
+        let pricesText = """
+            2025-01-01 price USD  1.4000 CAD
+            2025-01-05 price USD  1.4010 CAD
+            2025-01-10 price USD  1.4020 CAD
+            2025-01-15 price USD  1.4030 CAD
+            2020-01-01 price USD  1.3000 CAD
+            2026-11-27 price VTI                                359.40 USD
+            2026-11-27 price VGRO                                46.30 CAD
+            2026-11-30 price SHOP                               141.78 USD
+            2026-11-27 price USD  1.4247 CAD
+            """
+        try Data(rootText.utf8).write(to: workspace.appendingPathComponent("ledger.beancount"))
+        try Data(commoditiesText.utf8).write(to: workspace.appendingPathComponent("commodities.beancount"))
+        try Data(pricesText.utf8).write(to: workspace.appendingPathComponent("prices.beancount"))
+
+        let document = try LedgerFiles.load(folder: workspace)
+        try check(document.notices.isEmpty, "price update fixture books cleanly")
+        try check(document.commodityPrices["SHOP"] == [.init(quoteCurrency: "USD", provider: "yahoo", ticker: "SHOP")],
+                  "later price metadata line matches Beancount dict overwrite")
+        try check(document.commodityPrices["VGRO"] == [.init(quoteCurrency: "CAD", provider: "yahoo", ticker: "VGRO.TO")],
+                  "qualified beanprice yahoo module normalizes to yahoo")
+        try check(Beancount.parsePriceSources("CAD:^yahoo/USDCAD=X").first == .init(quoteCurrency: "CAD", provider: "yahoo", ticker: "USDCAD=X", invert: true) &&
+                  Beancount.parsePriceSources("USD:yahoo/^GSPC").first == .init(quoteCurrency: "USD", provider: "yahoo", ticker: "^GSPC", invert: false),
+                  "invert prefix before source module vs Yahoo index ticker")
+
+        let today = LedgerDates.parse("2026-11-30")!
+        let plan = LedgerPriceUpdater.plan(for: document, today: today)
+        try check(plan.targetFile == "prices.beancount", "selects prices.beancount")
+        try check(plan.fetchBankOfCanadaUSDCAD, "enables Bank of Canada USD/CAD updates for CAD/USD ledger")
+        try check(plan.yahooJobs.map(\.commodity) == ["VGRO", "VTI"],
+                  "schedules only held, stale, non-USD/CAD yahoo commodities (skips SOLD, SHOP.UNVEST, up-to-date SHOP, CAD, USD)")
+
+        // Mock Yahoo Finance + Bank of Canada HTTP responses.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let tsNov27 = Int(utc.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 14, minute: 30))!.timeIntervalSince1970)
+        let tsNov30 = Int(utc.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 14, minute: 30))!.timeIntervalSince1970)
+        let vtiJSON = Data("""
+            {"chart":{"result":[{"meta":{"exchangeTimezoneName":"America/New_York","priceHint":2},"timestamp":[\(tsNov27),\(tsNov30)],"indicators":{"quote":[{"close":[359.40,361.2500001]}]}}]}}
+            """.utf8)
+        let vgroJSON = Data("""
+            {"chart":{"result":[{"meta":{"exchangeTimezoneName":"America/Toronto","priceHint":2},"timestamp":[\(tsNov30)],"indicators":{"quote":[{"close":[46.80]}]}}]}}
+            """.utf8)
+        let bocJSON = Data("""
+            {"observations":[{"d":"2026-11-27","FXUSDCAD":{"v":"1.4247"}},{"d":"2026-11-30","FXUSDCAD":{"v":"1.4305"}}]}
+            """.utf8)
+
+        let mockFetch: LedgerPriceUpdater.Fetch = { request in
+            let url = request.url!.absoluteString
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.contains("/VTI?") {
+                // Simulate query1 timeout and query2 fallback succeeding on retry.
+                if url.contains("query1.finance.yahoo.com") { throw URLError(.timedOut) }
+                return (vtiJSON, ok)
+            }
+            if url.contains("/VGRO.TO?") { return (vgroJSON, ok) }
+            if url.contains("bankofcanada.ca/valet/observations/FXUSDCAD") {
+                if !url.contains("start_date=2026-11-15") { throw LedgerFileError("Unexpected BoC range: \(url)") }
+                return (bocJSON, ok)
+            }
+            throw LedgerFileError("Unexpected URL: \(url)")
+        }
+
+        let result = await LedgerPriceUpdater.fetchUpdates(document: document, today: today, fetch: mockFetch)
+        try check(result.attemptedNetwork && result.hadNetworkSuccess && !result.hadTransientFailure,
+                  "reports full network success after retry fallback without transient failure")
+        try check(result.lines == [
+            "2026-11-30 price VGRO                                46.80 CAD",
+            "2026-11-30 price VTI                                361.25 USD",
+            "2026-11-29 price USD  1.4247 CAD  ; rate from 2026-11-27",
+            "2026-11-30 price USD  1.4305 CAD"
+        ], "emits aligned Yahoo prices and Bank of Canada USD/CAD rates including weekend prior-rate note; got: \(result.lines)")
+
+        // Partial transient failure keeps successful lines but marks hadTransientFailure so daily gate retries.
+        let partial = await LedgerPriceUpdater.fetchUpdates(document: document, today: today) { request in
+            let url = request.url!.absoluteString
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.contains("/VGRO.TO?") { return (vgroJSON, ok) }
+            throw URLError(.timedOut)
+        }
+        try check(partial.hadNetworkSuccess && partial.hadTransientFailure && partial.lines.count == 1,
+                  "partial transient failure preserves fetched prices while signaling retry")
+
+        // Offline fetch reports failure without succeeding.
+        let offline = await LedgerPriceUpdater.fetchUpdates(document: document, today: today) { _ in
+            throw LedgerFileError("Offline")
+        }
+        try check(offline.attemptedNetwork && !offline.hadNetworkSuccess && offline.hadTransientFailure && offline.lines.isEmpty,
+                  "offline fetch reports transient failure so daily gate can retry later")
+
+        // Daily gate tracks per-folder calendar day.
+        try check(LedgerPriceUpdater.shouldRun(for: workspace, today: today, defaults: defaults), "should run initially")
+        LedgerPriceUpdater.markRan(for: workspace, today: today, defaults: defaults)
+        try check(!LedgerPriceUpdater.shouldRun(for: workspace, today: today, defaults: defaults), "skips second run same day")
+        try check(LedgerPriceUpdater.shouldRun(for: workspace, today: LedgerDates.adding(1, to: today), defaults: defaults), "runs again next day")
+
+        // Coordinated append via LedgerStore updates prices.beancount and deduplicates live.
+        let store = LedgerStore(defaults: defaults, operations: LedgerStoreChecks.operations(folder: workspace))
+        await store.connect(workspace, remember: false)
+        let revBefore = store.revision
+        let applied = await store.applySilentPriceUpdate(path: result.targetFile, lines: result.lines, expectedSourceID: store.sourceID)
+        try check(applied && store.revision == revBefore + 1, "silent price update appends and publishes new revision")
+        let diskAfterFirst = try String(contentsOf: workspace.appendingPathComponent("prices.beancount"), encoding: .utf8)
+        try check(diskAfterFirst.contains("2026-11-30 price VTI                                361.25 USD\n") &&
+                  diskAfterFirst.contains("2026-11-29 price USD  1.4247 CAD  ; rate from 2026-11-27\n"),
+                  "appended price directives persisted to prices.beancount")
+
+        // Re-applying identical lines deduplicates cleanly without duplicating bytes.
+        let revAfterFirst = store.revision
+        let appliedAgain = await store.applySilentPriceUpdate(path: result.targetFile, lines: result.lines, expectedSourceID: store.sourceID)
+        let diskAfterSecond = try String(contentsOf: workspace.appendingPathComponent("prices.beancount"), encoding: .utf8)
+        try check(appliedAgain && diskAfterSecond == diskAfterFirst && store.revision == revAfterFirst,
+                  "live deduplication prevents duplicate price lines")
+
+        // Invalid price lines are rejected safely without modifying disk.
+        let rejected = await store.applySilentPriceUpdate(path: result.targetFile, lines: ["not a price line"], expectedSourceID: store.sourceID)
+        try check(!rejected && store.state == .ready && store.errorMessage == nil,
+                  "invalid silent price update fails quietly without disturbing store state")
     }
 
     static func require<T>(_ value: T?, _ message: String) throws -> T {
