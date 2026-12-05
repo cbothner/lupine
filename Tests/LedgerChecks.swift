@@ -548,6 +548,54 @@ struct LedgerChecks {
                   "edit pre-population preserves precision, signs, currencies, and price annotations")
         try check(LedgerDraft.status(draftPostings, decimalSeparator: ".", booking: taggedDoc.booking) == .balanced,
                   "tolerance-balanced FX transaction stays savable in edit form")
+
+        // Currency suggestions: fiat-first ordering, account recency, single-currency inference, search ranking, and custom normalization.
+        let currencyDoc = SampleLedger.load(Data("""
+            option "operating_currency" "CAD"
+            2024-01-01 open Assets:USCard
+            2024-01-01 open Assets:Brokerage
+            2024-01-01 open Assets:Restricted VEQT,USD,CAD
+            2024-01-01 open Expenses:Food
+            2024-01-01 open Equity:Opening
+            2024-01-01 price EUR 1.50 CAD
+            2024-01-02 * "Cafe" "Lunch"
+              Expenses:Food  12.00 USD
+              Assets:USCard  -12.00 USD
+            2024-01-03 * "Buy" "ETF"
+              Assets:Brokerage  5 BNDX {50.00 USD}
+              Assets:Brokerage  -250.00 USD
+            2024-01-04 * "Buy" "Second ETF"
+              Assets:Brokerage  2 AGG {100.00 USD}
+              Assets:Brokerage  -200.00 USD
+            """.utf8))
+        try check(currencyDoc.notices.isEmpty, "currency suggestion fixture books cleanly")
+        let currencySearch = LedgerEntrySuggestions(document: currencyDoc)
+        let allChoices = currencySearch.currencyChoices(for: nil, preferred: "CAD")
+        try check(allChoices == ["CAD", "EUR", "USD", "AGG", "BNDX", "VEQT"],
+                  "currency choices place preferred currency first, then other fiat currencies, then commodities alphabetically")
+        try check(currencySearch.currencyChoices(for: "Assets:Restricted", preferred: "CAD") == ["CAD", "USD", "VEQT"],
+                  "restricted account choices only include declared currencies sorted fiat-first")
+        try check(currencySearch.recentCurrencies(for: "Assets:Brokerage") == ["AGG", "USD", "BNDX"],
+                  "account recent currencies order most recently posted currencies first")
+        try check(currencySearch.inferredCurrency(for: "Assets:USCard", preferred: "CAD") == "USD" &&
+                  currencySearch.inferredCurrency(for: "Assets:Brokerage", preferred: "CAD") == nil &&
+                  currencySearch.inferredCurrency(for: "Assets:Restricted", preferred: "CAD") == "CAD",
+                  "currency inference detects single-currency accounts without guessing on multi-currency accounts")
+        let fromUSCard = LedgerDraft.initialPostings(in: currencyDoc, context: "Assets:USCard", date: day)
+        try check(fromUSCard.allSatisfy { $0.currency == "USD" },
+                  "new transaction from an unconstrained single-currency USD account defaults to USD")
+        let fromBrokerage = LedgerDraft.initialPostings(in: currencyDoc, context: "Assets:Brokerage", date: day)
+        try check(fromBrokerage.allSatisfy { $0.currency == "CAD" },
+                  "new transaction from a multi-currency unconstrained account keeps operating currency")
+        try check(LedgerEntrySuggestions.currencyMatches("us", in: allChoices) == ["USD"] &&
+                  LedgerEntrySuggestions.currencyMatches("d", in: allChoices) == ["CAD", "USD", "BNDX"] &&
+                  LedgerEntrySuggestions.currencyMatches("veqt", in: allChoices) == ["VEQT"],
+                  "currency search ranks exact, prefix, then substring matches while keeping fiat-first order")
+        try check(LedgerEntrySuggestions.normalizeCurrency("  nvda ") == "NVDA" &&
+                  LedgerEntrySuggestions.normalizeCurrency("vgro.to") == "VGRO.TO" &&
+                  LedgerEntrySuggestions.normalizeCurrency("123") == nil &&
+                  LedgerEntrySuggestions.normalizeCurrency("bad code") == nil,
+                  "custom currency normalization uppercases valid Beancount symbols and rejects invalid syntax")
         let meta = LedgerDraft.metadataLines(from: hotel.source)
         try check(meta == ["  time: \"18:30\""], "header metadata lines are preserved on edit")
         let formatted = try require(LedgerDraft.formatTransaction(

@@ -38,6 +38,8 @@ struct LedgerEntrySuggestions {
     private let accounts: [Name]
     private let tags: [Name]
     private let accountDetails: [String: LedgerAccount]
+    private let knownCurrencies: Set<String>
+    private let accountRecentCurrencies: [String: [String]]
 
     init(document: LedgerDocument) {
         var seenPayees: Set<String> = []
@@ -46,6 +48,19 @@ struct LedgerEntrySuggestions {
         var orderedAccounts: [String] = []
         var seenTags: Set<String> = []
         var recentTags: [Name] = []
+        var currencies = Set(document.operatingCurrencies + ["CAD", "USD"])
+        var recentByAccount: [String: [String]] = [:]
+        var seenByAccount: [String: Set<String>] = [:]
+
+        for account in document.accounts.values {
+            currencies.formUnion(account.currencies)
+        }
+        for price in document.prices {
+            currencies.insert(price.currency)
+            currencies.insert(price.quote.currency)
+        }
+        currencies.formUnion(document.commodityPrices.keys)
+
         // Booked transactions are oldest first.
         for transaction in document.transactions.reversed() {
             let payee = transaction.payee.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,8 +68,16 @@ struct LedgerEntrySuggestions {
             for tag in transaction.tags {
                 if seenTags.insert(Self.key(tag)).inserted { recentTags.append(Name(tag, tag: true)) }
             }
-            for posting in transaction.postings where document.accounts[posting.account] != nil {
-                if seenAccounts.insert(posting.account).inserted { orderedAccounts.append(posting.account) }
+            for posting in transaction.postings {
+                if let code = posting.units?.currency {
+                    currencies.insert(code)
+                    if seenByAccount[posting.account, default: []].insert(code).inserted {
+                        recentByAccount[posting.account, default: []].append(code)
+                    }
+                }
+                if document.accounts[posting.account] != nil, seenAccounts.insert(posting.account).inserted {
+                    orderedAccounts.append(posting.account)
+                }
             }
         }
         orderedAccounts += document.accounts.keys.filter { !seenAccounts.contains($0) }
@@ -63,6 +86,8 @@ struct LedgerEntrySuggestions {
         accounts = orderedAccounts.map { Name($0, account: true) }
         tags = recentTags
         accountDetails = document.accounts
+        knownCurrencies = currencies
+        accountRecentCurrencies = recentByAccount
     }
 
     func payeeMatches(_ text: String) -> [String] {
@@ -76,6 +101,57 @@ struct LedgerEntrySuggestions {
     func accountMatches(_ text: String, on date: Date) -> [String] {
         let day = LedgerDates.calendar.startOfDay(for: date)
         return Self.matches(accounts, text: text) { [accountDetails] in accountDetails[$0]?.isOpen(on: day) == true }
+    }
+
+    /// Returns valid currency choices for `account` sorted preferred-first, then fiat alphabetically, then commodities alphabetically.
+    func currencyChoices(for account: String?, preferred: String, extra: [String] = []) -> [String] {
+        if let account, let restricted = accountDetails[account]?.currencies, !restricted.isEmpty {
+            return Array(Set(restricted)).sorted { LedgerFormat.compareCurrencies($0, $1, preferred: preferred) }
+        }
+        var pool = knownCurrencies
+        pool.insert(preferred)
+        pool.formUnion(extra)
+        return pool.sorted { LedgerFormat.compareCurrencies($0, $1, preferred: preferred) }
+    }
+
+    /// Currencies most recently used in `account`, filtered to what the account still accepts.
+    func recentCurrencies(for account: String?) -> [String] {
+        guard let account, let recent = accountRecentCurrencies[account], !recent.isEmpty else { return [] }
+        guard let details = accountDetails[account] else { return recent }
+        return recent.filter { details.accepts($0) }
+    }
+
+    /// Infers a single unambiguous currency for an account when it only allows or has only ever used one currency.
+    func inferredCurrency(for account: String?, preferred: String) -> String? {
+        guard let account, let details = accountDetails[account] else { return nil }
+        if !details.currencies.isEmpty {
+            return details.currencies.sorted { LedgerFormat.compareCurrencies($0, $1, preferred: preferred) }.first
+        }
+        let recent = recentCurrencies(for: account)
+        return recent.count == 1 ? recent[0] : nil
+    }
+
+    /// Ranks `choices` against a typed query (exact -> prefix -> substring) while preserving fiat-first order within each rank.
+    static func currencyMatches(_ query: String, in choices: [String]) -> [String] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !needle.isEmpty else { return choices }
+        var exact: [String] = []
+        var prefix: [String] = []
+        var contains: [String] = []
+        for code in choices {
+            let upper = code.uppercased()
+            if upper == needle { exact.append(code) }
+            else if upper.hasPrefix(needle) { prefix.append(code) }
+            else if upper.contains(needle) { contains.append(code) }
+        }
+        return exact + prefix + contains
+    }
+
+    /// Normalizes a typed custom currency code if it is valid Beancount commodity syntax.
+    static func normalizeCurrency(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !trimmed.isEmpty, Beancount.validCurrency(trimmed) else { return nil }
+        return trimmed
     }
 
     private static func matches(_ names: [Name], text: String, eligible: @escaping (String) -> Bool = { _ in true }) -> [String] {

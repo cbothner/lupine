@@ -28,10 +28,30 @@ enum LedgerDraft {
     static func initialPostings(in document: LedgerDocument, context: String?, date: Date) -> [LedgerDraftPosting] {
         let day = LedgerDates.calendar.startOfDay(for: date)
         let selected = context.flatMap { document.accounts[$0] }.flatMap { $0.isOpen(on: day) ? $0 : nil }
-        let currency = selected?.currencies.first ?? document.operatingCurrencies.first ?? "CAD"
+        let preferred = document.operatingCurrencies.first ?? "CAD"
+        let currency = inferredCurrency(for: selected, in: document, preferred: preferred) ?? preferred
         let negative = selected.flatMap { document.category(of: $0.name)?.displaySign } == -1
         return [.init(account: selected?.name, currency: currency, negative: negative),
                 .init(currency: currency, negative: !negative)]
+    }
+
+    private static func inferredCurrency(for account: LedgerAccount?, in document: LedgerDocument, preferred: String) -> String? {
+        guard let account else { return nil }
+        if !account.currencies.isEmpty {
+            return account.currencies.sorted { LedgerFormat.compareCurrencies($0, $1, preferred: preferred) }.first
+        }
+        var found: String?
+        for transaction in document.transactions {
+            for posting in transaction.postings where posting.account == account.name {
+                guard let code = posting.units?.currency else { continue }
+                if let existing = found {
+                    if existing != code { return nil }
+                } else {
+                    found = code
+                }
+            }
+        }
+        return found
     }
 
     static func postings(from transaction: LedgerTransaction, in document: LedgerDocument, decimalSeparator: String) -> [LedgerDraftPosting] {

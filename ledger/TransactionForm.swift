@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct TransactionForm: View {
-    private enum Field: Hashable { case payee, memo, tag, account(UUID), amount(UUID), annotation(UUID) }
+    private enum Field: Hashable { case payee, memo, tag, account(UUID), amount(UUID), currency(UUID), annotation(UUID) }
 
     let document: LedgerDocument
     let sample: Bool
@@ -11,7 +11,6 @@ struct TransactionForm: View {
     private let metadataLines: [String]
     private let onCancel: (() -> Void)?
     private let onSaved: (() -> Void)?
-    private let currencies: [String]
     private let defaultCurrency: String
     private let suggestions: LedgerEntrySuggestions
 
@@ -19,6 +18,7 @@ struct TransactionForm: View {
     @State private var postings: [LedgerDraftPosting]
     @State private var expandedAnnotations: Set<UUID>
     @State private var accountQueries: [UUID: String] = [:]
+    @State private var currencyPickerPostingID: UUID?
     @State private var payee: String
     @State private var memo: String
     @State private var tags: [String]
@@ -97,12 +97,6 @@ struct TransactionForm: View {
         _showingTags = State(initialValue: !tags.isEmpty)
         _file = State(initialValue: file)
         suggestions = LedgerEntrySuggestions(document: document)
-        var codes = Set(document.operatingCurrencies + ["CAD", "USD", currency] + postings.map(\.currency))
-        for account in document.accounts.values { codes.formUnion(account.currencies) }
-        for tx in document.transactions {
-            for post in tx.postings { if let code = post.units?.currency { codes.insert(code) } }
-        }
-        currencies = [currency] + codes.subtracting([currency]).sorted()
     }
 
     private var decimalSeparator: String { Locale.current.decimalSeparator ?? "." }
@@ -161,8 +155,19 @@ struct TransactionForm: View {
                             showingTags = false
                         }
                     }
+                    if let activeCurrencyID = currencyPickerPostingID {
+                        if field != .currency(activeCurrencyID) && field != nil {
+                            currencyPickerPostingID = nil
+                        }
+                    }
                     if let field, field != .payee {
-                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(field, anchor: .top) }
+                        let target: Field = if case .currency(let id) = field { .account(id) } else { field }
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(target, anchor: .top) }
+                    }
+                }
+                .onChange(of: currencyPickerPostingID) { _, id in
+                    if let id {
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(Field.account(id), anchor: .top) }
                     }
                 }
                 #if os(iOS)
@@ -550,13 +555,17 @@ struct TransactionForm: View {
                         }
                     }
 
-                currencyPicker(posting.currency, for: account)
+                currencyPicker(for: posting.wrappedValue)
             }
             .padding(.leading, 30)
             .padding(.trailing, 12)
-            .padding(.bottom, remainder != nil || expandedAnnotations.contains(id) ? 6 : 9)
+            .padding(.bottom, (currencyPickerPostingID == id || remainder != nil || expandedAnnotations.contains(id)) ? 6 : 9)
             .padding(.top, 2)
             .id(Field.amount(id))
+
+            if currencyPickerPostingID == id {
+                inlineCurrencyPicker(for: posting.wrappedValue)
+            }
 
             if let remainder {
                 fillButton(remainder, for: posting)
@@ -613,12 +622,40 @@ struct TransactionForm: View {
 
     private func selectAccount(_ name: String, for id: UUID) {
         guard let index = postings.firstIndex(where: { $0.id == id }), let account = openAccount(name) else { return }
+        let noAmountsEntered = postings.allSatisfy {
+            $0.quantity.trimmingCharacters(in: .whitespaces).isEmpty && $0.annotation.trimmingCharacters(in: .whitespaces).isEmpty
+        }
         postings[index].account = name
-        if !account.accepts(postings[index].currency), let currency = account.currencies.first {
-            postings[index].currency = currency
+        if !account.accepts(postings[index].currency),
+           let currency = suggestions.inferredCurrency(for: name, preferred: defaultCurrency) {
+            applyCurrency(currency, for: id, refocusAmount: false)
+        } else if noAmountsEntered,
+                  let inferred = suggestions.inferredCurrency(for: name, preferred: defaultCurrency),
+                  inferred != postings[index].currency {
+            applyCurrency(inferred, for: id, refocusAmount: false)
         }
         accountQueries[id] = nil
         focus = .amount(id)
+    }
+
+    private func applyCurrency(_ newCurrency: String, for id: UUID, refocusAmount: Bool = true) {
+        guard let index = postings.firstIndex(where: { $0.id == id }) else { return }
+        let oldCurrency = postings[index].currency
+        postings[index].currency = newCurrency
+        if oldCurrency != newCurrency {
+            for i in postings.indices where i != index {
+                let untouched = postings[i].quantity.trimmingCharacters(in: .whitespaces).isEmpty
+                    && postings[i].annotation.trimmingCharacters(in: .whitespaces).isEmpty
+                let allowed = openAccount(postings[i].account)?.accepts(newCurrency) ?? true
+                if untouched && postings[i].currency == oldCurrency && allowed {
+                    postings[i].currency = newCurrency
+                }
+            }
+        }
+        currencyPickerPostingID = nil
+        if refocusAmount, postings[index].quantity.trimmingCharacters(in: .whitespaces).isEmpty {
+            focus = .amount(id)
+        }
     }
 
     private func focusPosting(at index: Int) {
@@ -642,7 +679,8 @@ struct TransactionForm: View {
     }
 
     private func removePosting(_ id: UUID) {
-        if focus == .account(id) || focus == .amount(id) || focus == .annotation(id) { focus = nil }
+        if focus == .account(id) || focus == .amount(id) || focus == .currency(id) || focus == .annotation(id) { focus = nil }
+        if currencyPickerPostingID == id { currencyPickerPostingID = nil }
         postings.removeAll { $0.id == id }
         accountQueries[id] = nil
         expandedAnnotations.remove(id)
@@ -710,6 +748,26 @@ struct TransactionForm: View {
 
                 if case .amount(let id) = focus {
                     if let index = postings.firstIndex(where: { $0.id == id }) {
+                        let posting = postings[index]
+                        let restricted = posting.account.flatMap { document.accounts[$0]?.currencies } ?? []
+                        if restricted.count != 1 {
+                            Button {
+                                openCurrencyPicker(for: id)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(verbatim: posting.currency)
+                                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 7.5, weight: .bold))
+                                        .foregroundStyle(LedgerStyle.faint)
+                                }
+                                .foregroundStyle(LedgerStyle.ink)
+                                .padding(.horizontal, 9)
+                                .frame(height: 30)
+                                .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .accessibilityLabel("Change currency, currently \(posting.currency)")
+                        }
                         Button {
                             postings[index].negative.toggle()
                         } label: {
@@ -758,30 +816,77 @@ struct TransactionForm: View {
         .buttonStyle(LedgerPress())
     }
 
-    private func currencyPicker(_ selection: Binding<String>, for account: String?) -> some View {
-        let restricted = account.flatMap { document.accounts[$0]?.currencies } ?? []
-        let choices = restricted.isEmpty ? currencies : restricted
-        return Menu {
-            Picker("Currency", selection: selection) {
-                ForEach(choices, id: \.self) { Text(verbatim: $0).tag($0) }
-            }
+    private func openCurrencyPicker(for id: UUID) {
+        if currencyPickerPostingID == id {
+            currencyPickerPostingID = nil
+            if focus == .currency(id) { focus = nil }
+        } else {
+            currencyPickerPostingID = id
+            focus = .currency(id)
+        }
+    }
+
+    private func currencyPicker(for posting: LedgerDraftPosting) -> some View {
+        let restricted = posting.account.flatMap { document.accounts[$0]?.currencies } ?? []
+        let isLocked = restricted.count == 1
+        let isOpen = currencyPickerPostingID == posting.id
+
+        return Button {
+            openCurrencyPicker(for: posting.id)
         } label: {
             HStack(spacing: 4) {
-                Text(verbatim: selection.wrappedValue)
+                Text(verbatim: posting.currency)
                     .font(.system(.caption, design: .monospaced).weight(.medium))
-                if choices.count > 1 {
-                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
-                        .foregroundStyle(LedgerStyle.faint)
+                if !isLocked {
+                    Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(isOpen ? LedgerStyle.accent : LedgerStyle.faint)
                 }
             }
-            .foregroundStyle(LedgerStyle.ink)
+            .foregroundStyle(isOpen ? LedgerStyle.accent : LedgerStyle.ink)
             .padding(.horizontal, 8)
             .frame(height: 28)
-            .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 6))
+            .background(isOpen ? LedgerStyle.accentTint : LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle().inset(by: -4))
         }
-        .disabled(choices.count <= 1)
-        .accessibilityLabel("Posting currency: \(selection.wrappedValue)")
+        .buttonStyle(LedgerPress())
+        .disabled(isLocked)
+        .accessibilityLabel("Posting currency: \(posting.currency)")
+        .accessibilityHint(isLocked ? "Required by account" : (isOpen ? "Close currency picker" : "Choose or type a currency"))
+    }
+
+    private func inlineCurrencyPicker(for posting: LedgerDraftPosting) -> some View {
+        let accountDetails = posting.account.flatMap { document.accounts[$0] }
+        let restricted = accountDetails?.currencies ?? []
+        let choices = suggestions.currencyChoices(
+            for: posting.account,
+            preferred: defaultCurrency,
+            extra: postings.map(\.currency)
+        )
+        let recent = suggestions.recentCurrencies(for: posting.account)
+        let siblingCurrencies = postings
+            .filter { $0.id != posting.id }
+            .map(\.currency)
+            .filter { accountDetails?.accepts($0) ?? true }
+
+        return PostingCurrencyPicker(
+            current: posting.currency,
+            accountLabel: posting.account.map(LedgerAccountNames.short),
+            choices: choices,
+            recentForAccount: recent,
+            siblingCurrencies: siblingCurrencies,
+            allowsCustom: restricted.isEmpty,
+            searchFocus: $focus,
+            focusValue: .currency(posting.id),
+            select: { chosen in
+                applyCurrency(chosen, for: posting.id)
+            },
+            close: {
+                currencyPickerPostingID = nil
+                if focus == .currency(posting.id) { focus = nil }
+            }
+        )
+        .id(Field.currency(posting.id))
     }
 
     @ViewBuilder private func balanceBadge(_ status: LedgerDraft.Status) -> some View {
@@ -873,6 +978,296 @@ struct TransactionForm: View {
                 try await save(change)
                 if let onSaved { onSaved() } else { dismiss() }
             } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct PostingCurrencyPicker<FocusField: Hashable>: View {
+    let current: String
+    let accountLabel: String?
+    let choices: [String]
+    let recentForAccount: [String]
+    let siblingCurrencies: [String]
+    let allowsCustom: Bool
+    var searchFocus: FocusState<FocusField?>.Binding
+    let focusValue: FocusField
+    let select: (String) -> Void
+    let close: () -> Void
+
+    @State private var query = ""
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var matches: [String] {
+        LedgerEntrySuggestions.currencyMatches(trimmedQuery, in: choices)
+    }
+
+    private var customCandidate: String? {
+        guard allowsCustom,
+              let code = LedgerEntrySuggestions.normalizeCurrency(trimmedQuery),
+              !choices.contains(code) else { return nil }
+        return code
+    }
+
+    private var quickPicks: [String] {
+        guard choices.count > 4 else { return [] }
+        var picks: [String] = []
+        var seen: Set<String> = []
+        func append(_ code: String) {
+            guard picks.count < 5, seen.insert(code).inserted else { return }
+            picks.append(code)
+        }
+        for code in siblingCurrencies where choices.contains(code) { append(code) }
+        for code in choices where LedgerFormat.isMoney(code) { append(code) }
+        return picks.count > 1 ? picks : []
+    }
+
+    private var accountRecentSection: [String] {
+        guard !recentForAccount.isEmpty, recentForAccount.count < choices.count else { return [] }
+        return Array(recentForAccount.prefix(4))
+    }
+
+    private var cashChoices: [String] { choices.filter { LedgerFormat.isMoney($0) } }
+    private var commodityChoices: [String] { choices.filter { !LedgerFormat.isMoney($0) } }
+
+    var body: some View {
+        let isSearching = !trimmedQuery.isEmpty
+        let filtered = matches
+        let custom = customCandidate
+        let quick = isSearching ? [] : quickPicks
+        let rowHeight: CGFloat = 36
+        let searchRowCount = filtered.count + (custom != nil ? 1 : 0)
+        let browseRowCount = choices.count + accountRecentSection.count
+            + (accountRecentSection.isEmpty ? 0 : 1)
+            + (!cashChoices.isEmpty && !commodityChoices.isEmpty ? 2 : 0)
+        let needsScroll = isSearching ? searchRowCount > 6 : browseRowCount > 6
+
+        VStack(alignment: .leading, spacing: 0) {
+            LedgerRule(opacity: 0.7)
+
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption2)
+                        .foregroundStyle(LedgerStyle.faint)
+                        .accessibilityHidden(true)
+                    TextField(allowsCustom ? "Search or type code" : "Filter currencies", text: $query)
+                        .font(.system(.caption, design: .monospaced))
+                        .focused(searchFocus, equals: focusValue)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .keyboardType(.asciiCapable)
+                        .textInputAutocapitalization(.characters)
+                        #endif
+                        .submitLabel(.done)
+                        .onSubmit(commitTyped)
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(LedgerStyle.faint)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear currency search")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 7))
+
+                Button("Done", action: close)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(LedgerStyle.accent)
+                    .buttonStyle(LedgerPress())
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, quick.isEmpty ? 8 : 7)
+
+            if !quick.isEmpty {
+                LedgerFlowLayout(spacing: 6, lineSpacing: 5) {
+                    ForEach(quick, id: \.self) { code in
+                        let isSelected = code == current
+                        Button { select(code) } label: {
+                            Text(verbatim: code)
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                .foregroundStyle(isSelected ? LedgerStyle.accent : LedgerStyle.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(isSelected ? LedgerStyle.accentTint : LedgerStyle.surface, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(isSelected ? LedgerStyle.accent.opacity(0.45) : LedgerStyle.line, lineWidth: 0.5)
+                                        .allowsHitTesting(false)
+                                )
+                        }
+                        .buttonStyle(LedgerPress())
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+
+            LedgerRule(opacity: 0.6)
+
+            if needsScroll {
+                ScrollView {
+                    listContent(isSearching: isSearching, filtered: filtered, custom: custom, rowHeight: rowHeight)
+                }
+                .frame(height: 216)
+            } else {
+                listContent(isSearching: isSearching, filtered: filtered, custom: custom, rowHeight: rowHeight)
+            }
+        }
+        .background(LedgerStyle.background.opacity(0.65))
+    }
+
+    @ViewBuilder
+    private func listContent(isSearching: Bool, filtered: [String], custom: String?, rowHeight: CGFloat) -> some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            if isSearching {
+                if filtered.isEmpty && custom == nil {
+                    Text(invalidQueryHint)
+                        .font(.caption)
+                        .foregroundStyle(LedgerStyle.muted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                } else {
+                    ForEach(filtered, id: \.self) { code in
+                        currencyRow(code, showReturn: code == filtered.first, rowHeight: rowHeight)
+                        if code != filtered.last || custom != nil {
+                            LedgerRule(opacity: 0.5).padding(.leading, 12)
+                        }
+                    }
+                    if let custom {
+                        Button { select(custom) } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(LedgerStyle.accent)
+                                    .accessibilityHidden(true)
+                                Text("Use ")
+                                    .font(.caption)
+                                    .foregroundStyle(LedgerStyle.muted)
+                                + Text(verbatim: custom)
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(LedgerStyle.accent)
+                                Spacer(minLength: 4)
+                                if filtered.isEmpty {
+                                    Image(systemName: "return")
+                                        .font(.caption2)
+                                        .foregroundStyle(LedgerStyle.faint)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: rowHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(LedgerPress())
+                    }
+                }
+            } else {
+                let recent = accountRecentSection
+                let cash = cashChoices
+                let commodities = commodityChoices
+                let showKindHeaders = !cash.isEmpty && !commodities.isEmpty
+
+                if !recent.isEmpty {
+                    sectionHeader(accountLabel.map { "Used in \($0)" } ?? "Recent for account")
+                    ForEach(recent, id: \.self) { code in
+                        currencyRow(code, showReturn: false, rowHeight: rowHeight)
+                        if code != recent.last {
+                            LedgerRule(opacity: 0.5).padding(.leading, 12)
+                        }
+                    }
+                    LedgerRule(opacity: 0.8)
+                }
+
+                if showKindHeaders {
+                    sectionHeader("Cash")
+                    ForEach(cash, id: \.self) { code in
+                        currencyRow(code, showReturn: false, rowHeight: rowHeight)
+                        if code != cash.last {
+                            LedgerRule(opacity: 0.5).padding(.leading, 12)
+                        }
+                    }
+                    LedgerRule(opacity: 0.8)
+                    sectionHeader("Commodities")
+                    ForEach(commodities, id: \.self) { code in
+                        currencyRow(code, showReturn: false, rowHeight: rowHeight)
+                        if code != commodities.last {
+                            LedgerRule(opacity: 0.5).padding(.leading, 12)
+                        }
+                    }
+                } else {
+                    ForEach(choices, id: \.self) { code in
+                        currencyRow(code, showReturn: false, rowHeight: rowHeight)
+                        if code != choices.last {
+                            LedgerRule(opacity: 0.5).padding(.leading, 12)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var invalidQueryHint: String {
+        if !allowsCustom {
+            return "Account accepts \(choices.joined(separator: ", "))"
+        }
+        return "Start with a letter (A–Z, 0–9, ., _, -)"
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 10, weight: .semibold))
+            .tracking(0.5)
+            .foregroundStyle(LedgerStyle.faint)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func currencyRow(_ code: String, showReturn: Bool, rowHeight: CGFloat) -> some View {
+        let isSelected = code == current
+        let isFiat = LedgerFormat.isMoney(code)
+        return Button { select(code) } label: {
+            HStack(spacing: 8) {
+                Text(verbatim: code)
+                    .font(.system(.caption, design: .monospaced).weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? LedgerStyle.accent : (isFiat ? LedgerStyle.ink : LedgerStyle.muted))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if showReturn {
+                    Image(systemName: "return")
+                        .font(.caption2)
+                        .foregroundStyle(LedgerStyle.faint)
+                        .accessibilityHidden(true)
+                } else if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(LedgerStyle.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: rowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(LedgerPress())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func commitTyped() {
+        if let first = matches.first {
+            select(first)
+        } else if let custom = customCandidate {
+            select(custom)
         }
     }
 }
