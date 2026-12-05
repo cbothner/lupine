@@ -39,6 +39,7 @@ struct ContentView: View {
     @State private var statementMode = LedgerValueMode.cad
     @State private var statementGainBasis = LedgerGainBasis.lots
     @State private var statementChartCurrency: String?
+    @State private var statementBalanceCurrencies: Set<String>?
     @State private var budgetMonth: LedgerYearMonth?
     @State private var budgetCurrency: String?
     @State private var priceUpdateTask: Task<Void, Never>?
@@ -73,6 +74,7 @@ struct ContentView: View {
                     mode: $statementMode,
                     gainBasis: $statementGainBasis,
                     chartCurrency: $statementChartCurrency,
+                    balanceCurrencies: $statementBalanceCurrencies,
                     budgetMonth: $budgetMonth,
                     budgetCurrency: $budgetCurrency,
                     openFolder: { pickingFolder = true },
@@ -87,6 +89,7 @@ struct ContentView: View {
         .id(store.sourceID)
         .onChange(of: store.sourceID) { _, _ in
             statementChartCurrency = nil
+            statementBalanceCurrencies = nil
             budgetMonth = nil
             budgetCurrency = nil
             priceUpdateTask?.cancel()
@@ -308,6 +311,7 @@ private struct LedgerTab: View {
     @Binding var mode: LedgerValueMode
     @Binding var gainBasis: LedgerGainBasis
     @Binding var chartCurrency: String?
+    @Binding var balanceCurrencies: Set<String>?
     @Binding var budgetMonth: LedgerYearMonth?
     @Binding var budgetCurrency: String?
     let openFolder: () -> Void
@@ -582,7 +586,7 @@ private struct LedgerTab: View {
     private var valuation: some View {
         Menu {
             ForEach(LedgerValueMode.allCases) { option in
-                Button { mode = option; chartCurrency = nil } label: {
+                Button { mode = option; chartCurrency = nil; balanceCurrencies = nil } label: {
                     if mode == option { Label(option.rawValue, systemImage: "checkmark") } else { Text(option.rawValue) }
                 }
             }
@@ -608,7 +612,8 @@ private struct LedgerTab: View {
     }
 
     @ViewBuilder private func statement(_ report: LedgerReport, scope: ReportScope) -> some View {
-        StatementSummary(report: report, balance: tab == .balance, period: scope.period, mode: scope.mode, selectedCurrency: $chartCurrency)
+        StatementSummary(report: report, balance: tab == .balance, period: scope.period, mode: scope.mode,
+                         selectedCurrency: $chartCurrency, selectedBalanceCurrencies: $balanceCurrencies)
         ForEach(tab.categories, id: \.self) { category in
             if let root = report.sections[category] {
                 AccountTable(root: root, sign: category.displaySign, preferred: report.preferredCurrency,

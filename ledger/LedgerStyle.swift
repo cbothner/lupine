@@ -28,6 +28,21 @@ enum LedgerStyle {
     static let plotIncome = adaptive(0x36805D, 0x67BA8E)
     static let plotExpenses = adaptive(0xC25A4D, 0xDC7E72)
 
+    static let chartSeries: [Color] = [
+        plotIncome,
+        accent,
+        adaptive(0xB87324, 0xE0A254),
+        plotExpenses,
+        adaptive(0x6E5194, 0xA88CD1),
+        adaptive(0x2A7B80, 0x5BB3B8),
+        adaptive(0xA64B75, 0xDA83AB),
+        adaptive(0x6E7F34, 0xA4B865)
+    ]
+
+    static func chartColor(at index: Int) -> Color {
+        chartSeries[index % chartSeries.count]
+    }
+
     static let margin: CGFloat = 16
     static let readableWidth: CGFloat = 680
 
@@ -126,6 +141,31 @@ struct LedgerAmountText: View {
     }
 }
 
+struct LedgerOverflowBadge: View {
+    var count: Int
+    var showChevron = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Text("+\(count) more")
+                .font(.caption2.weight(.medium))
+                .monospacedDigit()
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(LedgerStyle.faint)
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(LedgerStyle.muted)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(LedgerStyle.inset, in: Capsule())
+        .overlay(Capsule().strokeBorder(LedgerStyle.line.opacity(0.8), lineWidth: 0.5).allowsHitTesting(false))
+        .accessibilityLabel("\(count) more currencies")
+    }
+}
+
 struct LedgerAmounts: View {
     var totals: LedgerTotals
     var preferred: String?
@@ -134,17 +174,25 @@ struct LedgerAmounts: View {
     var signed = false
     var dividers = false
     var tint: Color = LedgerStyle.ink
+    var maxLines: Int? = nil
+    var showOverflowChevron = false
 
     var body: some View {
         let amounts = totals.amounts(preferred: preferred)
+        let preview = maxLines.map { LedgerAmountPreview.make(from: amounts, maxLines: $0) }
+            ?? LedgerAmountPreview(visible: amounts, hiddenCount: 0)
         VStack(alignment: .trailing, spacing: 2) {
             if amounts.isEmpty {
                 if let preferred { amount(.init(number: 0, currency: preferred), code: showCode) }
                 else { Text("—").font(.footnote).foregroundStyle(LedgerStyle.faint) }
             } else {
-                ForEach(amounts, id: \.currency) { value in
-                    if dividers && value.currency != amounts.first?.currency { LedgerRule() }
+                ForEach(preview.visible, id: \.currency) { value in
+                    if dividers && value.currency != preview.visible.first?.currency { LedgerRule() }
                     amount(value, code: showCode || amounts.count > 1)
+                }
+                if preview.isTruncated {
+                    LedgerOverflowBadge(count: preview.hiddenCount, showChevron: showOverflowChevron)
+                        .padding(.top, 1)
                 }
             }
         }

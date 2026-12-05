@@ -14,6 +14,107 @@ enum LedgerJournalAnchor {
     }
 }
 
+/// Splits a multi-currency list for compact rows without ever replacing a single item with "+1 more".
+struct LedgerAmountPreview: Equatable, Sendable {
+    var visible: [LedgerAmount]
+    var hiddenCount: Int
+
+    var isTruncated: Bool { hiddenCount > 0 }
+
+    static func make(from items: [LedgerAmount], maxLines: Int) -> Self {
+        let limit = max(2, maxLines)
+        guard items.count > limit else {
+            return Self(visible: items, hiddenCount: 0)
+        }
+        let shown = limit - 1
+        return Self(visible: Array(items.prefix(shown)), hiddenCount: items.count - shown)
+    }
+}
+
+/// Resolves which currencies a Balance Sheet chart plots, supporting smart defaults
+/// (multi-line in Units, all cash currencies in Cost/Market, target currency in CAD/USD)
+/// and user-selected subsets.
+enum StatementCurrencySelection {
+    static let defaultUnitsLimit = 5
+
+    static func defaultSelection(
+        codes: [String],
+        mode: LedgerValueMode,
+        points: [LedgerChartPoint],
+        limit: Int = defaultUnitsLimit
+    ) -> [String] {
+        guard !codes.isEmpty else { return [] }
+        switch mode {
+        case .cad, .usd:
+            return [codes[0]]
+        case .cost, .market:
+            let cash = codes.filter { LedgerFormat.isMoney($0) }
+            return cash.isEmpty ? [codes[0]] : cash
+        case .units:
+            break
+        }
+        let cap = max(1, limit)
+        guard codes.count > cap else { return codes }
+
+        let latest = points.last?.netWorth.values ?? [:]
+        var peak: [String: Decimal] = [:]
+        for point in points {
+            for (code, value) in point.netWorth.values {
+                let magnitude = abs(value)
+                if magnitude > (peak[code] ?? 0) { peak[code] = magnitude }
+            }
+        }
+
+        let ranked = codes.enumerated().sorted { a, b in
+            let aVal = abs(latest[a.element] ?? 0)
+            let bVal = abs(latest[b.element] ?? 0)
+            let aActive = aVal > 0
+            let bActive = bVal > 0
+            if aActive != bActive { return aActive }
+
+            let aMoney = LedgerFormat.isMoney(a.element)
+            let bMoney = LedgerFormat.isMoney(b.element)
+            if aMoney != bMoney { return aMoney }
+
+            if aVal != bVal { return aVal > bVal }
+            let aPeak = peak[a.element] ?? 0
+            let bPeak = peak[b.element] ?? 0
+            if aPeak != bPeak { return aPeak > bPeak }
+            return a.offset < b.offset
+        }
+
+        let chosen = Set(ranked.prefix(cap).map(\.element))
+        return codes.filter { chosen.contains($0) }
+    }
+
+    static func resolved(
+        codes: [String],
+        selected: Set<String>?,
+        mode: LedgerValueMode,
+        points: [LedgerChartPoint],
+        limit: Int = defaultUnitsLimit
+    ) -> [String] {
+        if let selected {
+            let valid = codes.filter { selected.contains($0) }
+            if !valid.isEmpty { return valid }
+        }
+        return defaultSelection(codes: codes, mode: mode, points: points, limit: limit)
+    }
+
+    static func pickerLabel(active: [String], total: Int) -> String {
+        switch active.count {
+        case 0:
+            return "Currencies"
+        case 1:
+            return active[0]
+        case 2:
+            return "\(active[0]), \(active[1])"
+        default:
+            return active.count == total ? "All (\(total))" : "\(active.count) of \(total)"
+        }
+    }
+}
+
 /// Compact double-entry presentation of a transaction: one unsigned magnitude and directional legs.
 struct LedgerTransactionSummary: Equatable, Sendable {
     struct Leg: Equatable, Sendable {

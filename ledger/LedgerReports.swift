@@ -105,11 +105,7 @@ struct LedgerReport: Sendable {
         }
         if let target { codes.insert(target) }
         if codes.isEmpty { codes.insert(preferredCurrency) }
-        return codes.sorted { a, b in
-            if a == preferredCurrency { return b != preferredCurrency }
-            if b == preferredCurrency { return false }
-            return a < b
-        }
+        return codes.sorted { LedgerFormat.compareCurrencies($0, $1, preferred: preferredCurrency) }
     }
 }
 

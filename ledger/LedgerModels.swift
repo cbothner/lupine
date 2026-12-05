@@ -69,11 +69,8 @@ struct LedgerTotals: Equatable, Sendable {
     }
 
     func amounts(preferred: String?) -> [LedgerAmount] {
-        values.keys.sorted {
-            if $0 == preferred { return $1 != preferred }
-            if $1 == preferred { return false }
-            return $0 < $1
-        }.map { .init(number: values[$0]!, currency: $0) }
+        values.keys.sorted { LedgerFormat.compareCurrencies($0, $1, preferred: preferred) }
+            .map { .init(number: values[$0]!, currency: $0) }
     }
 }
 
@@ -97,6 +94,15 @@ struct LedgerFormat: Sendable {
 
     static var standard: Self { .init() }
     static func isMoney(_ code: String) -> Bool { fiat[code] != nil }
+
+    static func compareCurrencies(_ lhs: String, _ rhs: String, preferred: String?) -> Bool {
+        if lhs == preferred { return rhs != preferred }
+        if rhs == preferred { return false }
+        let lhsMoney = isMoney(lhs)
+        let rhsMoney = isMoney(rhs)
+        if lhsMoney != rhsMoney { return lhsMoney }
+        return lhs < rhs
+    }
     private static let fiat: [String: Int] = [
         "CAD": 2, "USD": 2, "EUR": 2, "GBP": 2, "AUD": 2, "CHF": 2, "NZD": 2, "HKD": 2,
         "MXN": 2, "CNY": 2, "INR": 2, "NOK": 2, "SEK": 2, "DKK": 2, "JPY": 0, "KRW": 0

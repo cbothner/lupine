@@ -19,6 +19,7 @@ struct LedgerPresentationChecks {
         try balanceAssertionRegisterChecks()
         try transactionSummaries()
         try chartScales()
+        try multiCurrencyPresentation()
     }
 
     static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
@@ -323,5 +324,115 @@ struct LedgerPresentationChecks {
         let quarterTicks = StatementChartXAxis.make(dates: days90, cadence: .daily)
         try check(quarterTicks.map(\.label) == ["Sep", "15", "Oct", "15", "Nov", "15"],
                   "Three-month daily chart labels month boundaries and mid-month ticks")
+    }
+
+    private static func multiCurrencyPresentation() throws {
+        var totals = LedgerTotals()
+        totals.add(.init(number: 10, currency: "VWO"))
+        totals.add(.init(number: 3, currency: "AGG"))
+        totals.add(.init(number: 161, currency: "USD"))
+        totals.add(.init(number: 50, currency: "EUR"))
+        totals.add(.init(number: 1000, currency: "CAD"))
+        totals.add(.init(number: 7, currency: "BNDX"))
+
+        let ordered = totals.amounts(preferred: "CAD")
+        try check(ordered.map(\.currency) == ["CAD", "EUR", "USD", "AGG", "BNDX", "VWO"],
+                  "Preferred currency comes first, followed by other fiat currencies alphabetically, then commodities alphabetically")
+
+        var usdOnly = LedgerTotals()
+        usdOnly.add(.init(number: 7, currency: "BNDX"))
+        usdOnly.add(.init(number: 161, currency: "USD"))
+        usdOnly.add(.init(number: 3, currency: "AGG"))
+        try check(usdOnly.amounts(preferred: "CAD").map(\.currency) == ["USD", "AGG", "BNDX"],
+                  "When preferred currency is absent, fiat currencies still precede commodities")
+
+        let empty = LedgerAmountPreview.make(from: [], maxLines: 3)
+        try check(empty.visible.isEmpty && empty.hiddenCount == 0 && !empty.isTruncated,
+                  "Empty preview stays empty")
+
+        let two = LedgerAmountPreview.make(from: Array(ordered.prefix(2)), maxLines: 3)
+        try check(two.visible.count == 2 && two.hiddenCount == 0 && !two.isTruncated,
+                  "Lists within maxLines are not truncated")
+
+        let three = LedgerAmountPreview.make(from: Array(ordered.prefix(3)), maxLines: 3)
+        try check(three.visible.count == 3 && three.hiddenCount == 0 && !three.isTruncated,
+                  "Lists equal to maxLines show all items instead of '+1 more'")
+
+        let four = LedgerAmountPreview.make(from: Array(ordered.prefix(4)), maxLines: 3)
+        try check(four.visible.map(\.currency) == ["CAD", "EUR"] && four.hiddenCount == 2 && four.isTruncated,
+                  "Lists exceeding maxLines keep maxLines-1 items plus the exact hidden count")
+
+        let six = LedgerAmountPreview.make(from: ordered, maxLines: 3)
+        try check(six.visible.map(\.currency) == ["CAD", "EUR"] && six.hiddenCount == 4 && six.isTruncated,
+                  "Large lists stay bounded to maxLines total rows")
+
+        // Multi-line Balance Sheet currency selection
+        let day1 = LedgerDates.parse("2026-01-31")!
+        let day2 = LedgerDates.parse("2026-02-28")!
+        var nw1 = LedgerTotals()
+        nw1.add(.init(number: 10_000, currency: "CAD"))
+        nw1.add(.init(number: 500, currency: "USD"))
+        nw1.add(.init(number: 3, currency: "AGG"))
+        nw1.add(.init(number: 60, currency: "BNDX"))
+        nw1.add(.init(number: 500, currency: "VEA"))
+        nw1.add(.init(number: 7_700, currency: "WSRD"))
+        nw1.add(.init(number: 5_200, currency: "WSRI"))
+        nw1.add(.init(number: Decimal(string: "0.01")!, currency: "IWO"))
+
+        var nw2 = nw1
+        nw2.add(.init(number: 250, currency: "CAD"))
+        let chartPoints = [
+            LedgerChartPoint(date: day1, netWorth: nw1),
+            LedgerChartPoint(date: day2, netWorth: nw2)
+        ]
+        let allCodes = ["CAD", "USD", "AGG", "BNDX", "IWO", "VEA", "WSRD", "WSRI"]
+
+        let unitsDefault = StatementCurrencySelection.defaultSelection(codes: allCodes, mode: .units, points: chartPoints)
+        try check(unitsDefault == ["CAD", "USD", "VEA", "WSRD", "WSRI"],
+                  "Units mode defaults to up to 5 currencies (fiat + largest holdings) in canonical order")
+
+        let smallUnits = StatementCurrencySelection.defaultSelection(codes: ["CAD", "VEQT"], mode: .units, points: chartPoints)
+        try check(smallUnits == ["CAD", "VEQT"],
+                  "Units mode selects all currencies when count is within the default limit")
+
+        let costDefault = StatementCurrencySelection.defaultSelection(codes: allCodes, mode: .cost, points: chartPoints)
+        try check(costDefault == ["CAD", "USD"],
+                  "Cost mode defaults to all cash currencies in canonical order")
+
+        let marketDefault = StatementCurrencySelection.defaultSelection(codes: allCodes, mode: .market, points: chartPoints)
+        try check(marketDefault == ["CAD", "USD"],
+                  "Market mode defaults to all cash currencies in canonical order")
+
+        let costNoCash = StatementCurrencySelection.defaultSelection(codes: ["AGG", "BNDX"], mode: .cost, points: chartPoints)
+        try check(costNoCash == ["AGG"],
+                  "Cost mode falls back to the first currency when no cash currencies are present")
+
+        let cadDefault = StatementCurrencySelection.defaultSelection(codes: allCodes, mode: .cad, points: chartPoints)
+        try check(cadDefault == ["CAD"],
+                  "Converted CAD/USD modes default to the target currency")
+
+        let drilled = StatementCurrencySelection.resolved(
+            codes: allCodes,
+            selected: ["BNDX", "AGG", "MISSING"],
+            mode: .units,
+            points: chartPoints
+        )
+        try check(drilled == ["AGG", "BNDX"],
+                  "Custom selection keeps valid currencies in canonical order and ignores missing codes")
+
+        let emptyFallback = StatementCurrencySelection.resolved(
+            codes: allCodes,
+            selected: ["MISSING"],
+            mode: .units,
+            points: chartPoints
+        )
+        try check(emptyFallback == unitsDefault,
+                  "Invalid or empty selection falls back cleanly to the default selection")
+
+        try check(StatementCurrencySelection.pickerLabel(active: ["CAD"], total: 8) == "CAD" &&
+                  StatementCurrencySelection.pickerLabel(active: ["CAD", "USD"], total: 8) == "CAD, USD" &&
+                  StatementCurrencySelection.pickerLabel(active: ["CAD", "USD", "VEA"], total: 8) == "3 of 8" &&
+                  StatementCurrencySelection.pickerLabel(active: allCodes, total: 8) == "All (8)",
+                  "Picker label formats single, pair, partial subset, and full selections concisely")
     }
 }

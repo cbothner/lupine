@@ -253,11 +253,16 @@ private struct JournalEntryView: View {
                                              tint: LedgerStyle.muted, font: .subheadline.weight(.medium))
                                 .fixedSize()
                         } else if !items.isEmpty {
+                            let preview = LedgerAmountPreview.make(from: items, maxLines: 3)
                             VStack(alignment: .trailing, spacing: 1) {
-                                ForEach(items, id: \.currency) { amount in
+                                ForEach(preview.visible, id: \.currency) { amount in
                                     LedgerAmountText(amount: amount, showCode: true, signed: false,
                                                      tint: LedgerStyle.ink, font: .subheadline.weight(.medium))
                                         .fixedSize()
+                                }
+                                if preview.isTruncated {
+                                    LedgerOverflowBadge(count: preview.hiddenCount)
+                                        .padding(.top, 1)
                                 }
                             }
                         }
