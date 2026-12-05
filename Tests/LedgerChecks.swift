@@ -1,8 +1,90 @@
+import Darwin
 import Foundation
 
 @main
 struct LedgerChecks {
-    @MainActor static func main() async throws {
+    private struct Suite {
+        let name: String
+        let run: @MainActor () async throws -> Void
+    }
+
+    @MainActor static func main() async {
+        let suites: [Suite] = [
+            Suite(name: "core", run: runCore),
+            Suite(name: "store", run: LedgerStoreChecks.run),
+            Suite(name: "budget", run: LedgerBudgetChecks.run),
+            Suite(name: "presentation", run: LedgerPresentationChecks.run)
+        ]
+
+        var selectedNames: [String] = []
+        var listOnly = false
+        var args = Array(CommandLine.arguments.dropFirst())
+        while let arg = args.first {
+            args.removeFirst()
+            switch arg {
+            case "--list":
+                listOnly = true
+            case "--only":
+                guard let value = args.first, !value.isEmpty else {
+                    fputs("Error: --only requires a suite name (available: \(suites.map(\.name).joined(separator: ", ")))\n", stderr)
+                    exit(2)
+                }
+                args.removeFirst()
+                selectedNames.append(contentsOf: value.split(separator: ",").map(String.init))
+            default:
+                fputs("Error: unknown argument '\(arg)'\n", stderr)
+                exit(2)
+            }
+        }
+
+        if listOnly {
+            for suite in suites { print(suite.name) }
+            return
+        }
+
+        let selected: [Suite]
+        if selectedNames.isEmpty {
+            selected = suites
+        } else {
+            let valid = Set(suites.map(\.name))
+            let unknown = selectedNames.filter { !valid.contains($0) }
+            if !unknown.isEmpty {
+                fputs("Error: unknown suite(s): \(unknown.joined(separator: ", ")) (available: \(suites.map(\.name).joined(separator: ", ")))\n", stderr)
+                exit(2)
+            }
+            let wanted = Set(selectedNames)
+            selected = suites.filter { wanted.contains($0.name) }
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        var failures: [(String, Error)] = []
+        for suite in selected {
+            let suiteStart = clock.now
+            do {
+                try await suite.run()
+                let elapsed = suiteStart.duration(to: clock.now)
+                let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+                print(String(format: "  [PASS] %@ (%.0f ms)", suite.name, ms))
+            } catch {
+                let elapsed = suiteStart.duration(to: clock.now)
+                let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+                fputs(String(format: "  [FAIL] %@ (%.0f ms): %@\n", suite.name, ms, String(describing: error)), stderr)
+                failures.append((suite.name, error))
+            }
+        }
+
+        let total = start.duration(to: clock.now)
+        let totalSeconds = Double(total.components.seconds) + Double(total.components.attoseconds) / 1e18
+        if failures.isEmpty {
+            print(String(format: "All %d suite(s) passed in %.2fs", selected.count, totalSeconds))
+        } else {
+            fputs(String(format: "%d of %d suite(s) failed in %.2fs\n", failures.count, selected.count, totalSeconds), stderr)
+            exit(1)
+        }
+    }
+
+    @MainActor static func runCore() async throws {
         try parsing()
         try filesAndReports()
         try additionalFeatures()
@@ -12,10 +94,6 @@ struct LedgerChecks {
         let today = LedgerDates.parse("2025-11-28")!
         let demo = SampleLedger.load(SampleLedger.text(today: today))
         try check(demo.notices.isEmpty && demo.transactions.count == 201, "sample ledger books without notices")
-        print("Ledger checks passed")
-        try await LedgerStoreChecks.run()
-        try await LedgerBudgetChecks.run()
-        LedgerPresentationChecks.run()
     }
 
     static func parsing() throws {
@@ -671,17 +749,17 @@ struct LedgerChecks {
                   "invalid silent price update fails quietly without disturbing store state")
     }
 
-    static func require<T>(_ value: T?, _ message: String) throws -> T {
-        guard let value else { throw LedgerFileError("Check failed: \(message)") }
+    static func require<T>(_ value: T?, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws -> T {
+        guard let value else { throw LedgerFileError("Check failed (\(file):\(line)): \(message)") }
         return value
     }
 
-    static func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
-        guard value() else { throw LedgerFileError("Check failed: \(message)") }
+    static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
+        guard value() else { throw LedgerFileError("Check failed (\(file):\(line)): \(message)") }
     }
 
-    static func expectFailure(_ message: String, _ work: () throws -> Void) throws {
+    static func expectFailure(_ message: String, file: StaticString = #fileID, line: UInt = #line, _ work: () throws -> Void) throws {
         do { try work() } catch { return }
-        try check(false, message)
+        try check(false, message, file: file, line: line)
     }
 }

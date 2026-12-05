@@ -26,11 +26,10 @@ struct LedgerStoreChecks {
         try await lifecycle(defaults: defaults, folder: folder)
         try await realFiles(defaults: defaults, folder: folder, workspace: workspace)
         try await delayedWork(defaults: defaults, folder: folder, workspace: workspace)
-        print("Ledger store checks passed (isolated defaults and temporary synthetic files)")
     }
 
-    static func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
-        if !value() { throw LedgerFileError("Store check failed: \(message)") }
+    static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
+        if !value() { throw LedgerFileError("Store check failed (\(file):\(line)): \(message)") }
     }
 
     static func background() throws {
@@ -68,10 +67,10 @@ struct LedgerStoreChecks {
         return operations
     }
 
-    @MainActor static func fails(_ store: LedgerStore, _ change: LedgerFiles.Change) async throws {
+    @MainActor static func fails(_ store: LedgerStore, _ change: LedgerFiles.Change, file: StaticString = #fileID, line: UInt = #line) async throws {
         do { try await store.save(change) }
         catch { return }
-        throw LedgerFileError("Expected save failure")
+        throw LedgerFileError("Expected save failure (\(file):\(line))")
     }
 
     @MainActor static func lifecycle(defaults: UserDefaults, folder: URL) async throws {

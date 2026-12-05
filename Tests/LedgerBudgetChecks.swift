@@ -7,11 +7,10 @@ struct LedgerBudgetChecks {
         try wildcardAllocateFillRoundTrip()
         try realFolderAndOptimisticConcurrency()
         try await storeSampleAndDiskBudgetSaves()
-        print("Ledger budget checks passed")
     }
 
-    static func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
-        guard value() else { throw LedgerFileError("Budget check failed: \(message)") }
+    static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
+        guard value() else { throw LedgerFileError("Budget check failed (\(file):\(line)): \(message)") }
     }
 
     static func calculationAndRollover() throws {
