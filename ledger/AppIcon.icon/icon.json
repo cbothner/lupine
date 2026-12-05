@@ -1,65 +1,117 @@
 {
-  "fill" : {
-    "linear-gradient" : [
-      "extended-srgb:0.125,0.415,0.340,1.0",
-      "extended-srgb:0.060,0.220,0.195,1.0"
-    ],
-    "orientation" : {
-      "start" : { "x" : 0.5, "y" : 0.0 },
-      "stop" : { "x" : 0.5, "y" : 1.0 }
-    }
-  },
-  "fill-specializations" : [
+  "fill-specializations": [
     {
-      "appearance" : "dark",
-      "value" : {
-        "linear-gradient" : [
-          "extended-srgb:0.095,0.165,0.150,1.0",
-          "extended-srgb:0.048,0.082,0.078,1.0"
-        ],
-        "orientation" : {
-          "start" : { "x" : 0.5, "y" : 0.0 },
-          "stop" : { "x" : 0.5, "y" : 1.0 }
-        }
+      "value": {
+        "solid": "display-p3:0.0000,0.2801,0.2275,1.0000"
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "solid": "display-p3:0.0233,0.1077,0.0875,1.0000"
       }
     }
   ],
-  "groups" : [
+  "groups": [
     {
-      "layers" : [
+      "layers": [
         {
-          "fill-specializations" : [
-            { "value" : { "solid" : "extended-srgb:1.0,1.0,1.0,1.0" } },
-            { "appearance" : "dark", "value" : { "solid" : "extended-srgb:0.94,0.98,0.96,1.0" } }
+          "fill-specializations": [
+            {
+              "value": {
+                "solid": "display-p3:1.0000,1.0000,1.0000,1.0000"
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "display-p3:0.9750,0.9900,0.9800,1.0000"
+              }
+            }
           ],
-          "glass" : true,
-          "image-name" : "dollar.svg",
-          "name" : "Dollar"
+          "glass": true,
+          "image-name": "dollar.svg",
+          "name": "Dollar"
         }
       ],
-      "shadow" : { "kind" : "neutral", "opacity" : 0.42 },
-      "specular" : true,
-      "translucency" : { "enabled" : true, "value" : 0.22 }
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.48
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      }
     },
     {
-      "layers" : [
+      "layers": [
         {
-          "fill-specializations" : [
-            { "value" : { "solid" : "extended-srgb:0.62,0.92,0.80,1.0" } },
-            { "appearance" : "dark", "value" : { "solid" : "extended-srgb:0.44,0.82,0.66,1.0" } }
-          ],
-          "glass" : true,
-          "image-name" : "orbit.svg",
-          "name" : "Orbit Arrows"
+          "glass": true,
+          "image-name": "orbit-inflow.svg",
+          "name": "Inflow Arrow"
         }
       ],
-      "shadow" : { "kind" : "neutral", "opacity" : 0.38 },
-      "specular" : true,
-      "translucency" : { "enabled" : true, "value" : 0.52 }
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.42
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.16
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "orbit-outflow.svg",
+          "name": "Outflow Arrow"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.44
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.1
+      }
+    },
+    {
+      "layers": [
+        {
+          "hidden-specializations": [
+            {
+              "appearance": "dark",
+              "value": true
+            }
+          ],
+          "image-name": "bg-light.svg",
+          "name": "Background Light"
+        },
+        {
+          "hidden-specializations": [
+            {
+              "value": true
+            },
+            {
+              "appearance": "dark",
+              "value": false
+            }
+          ],
+          "image-name": "bg-dark.svg",
+          "name": "Background Dark"
+        }
+      ]
     }
   ],
-  "supported-platforms" : {
-    "circles" : [ "watchOS" ],
-    "squares" : "shared"
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
   }
 }

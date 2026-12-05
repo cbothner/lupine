@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="outflow" gradientUnits="userSpaceOnUse" cx="831.7" cy="654.4" r="250">
+      <stop offset="0%" stop-color="color(display-p3 0.9577 0.0000 0.6639)"/>
+      <stop offset="42%" stop-color="color(display-p3 0.9996 0.0000 0.3969)"/>
+      <stop offset="100%" stop-color="color(display-p3 1.0000 0.1691 0.2311)"/>
+    </radialGradient>
+  </defs>
+  <g fill="url(#outflow)">
+    <path d="M 865.54 669.41 A 387.00 387.00 0 0 1 164.17 681.65 A 37.00 37.00 0 0 1 230.68 649.21 A 313.00 313.00 0 0 0 797.94 639.31 A 37.00 37.00 0 0 1 865.54 669.41 Z"/><path d="M 187.85 701.17 L 297.96 730.67 A 37.00 37.00 0 0 0 317.11 659.20 L 207.00 629.69 A 37.00 37.00 0 0 0 187.85 701.17 Z"/><path d="M 160.62 661.56 L 148.71 774.94 A 37.00 37.00 0 0 0 222.30 782.67 L 234.22 669.30 A 37.00 37.00 0 0 0 160.62 661.56 Z"/>
+  </g>
+</svg>
