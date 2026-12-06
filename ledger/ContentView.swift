@@ -449,7 +449,14 @@ private struct LedgerTab: View {
             ? (store.document?.presentation.format ?? .standard)
             : (presented?.report.format ?? .standard)
 
-        return LedgerPage(store: store, hasReport: hasReport, preparing: preparing, refreshable: tab != .budget, opaqueNavBar: tab != .budget) {
+        let preparingLabel: String = switch tab {
+        case .income, .balance: "Preparing report…"
+        case .budget: "Preparing budget…"
+        case .journal: "Preparing journal…"
+        }
+
+        return LedgerPage(store: store, hasReport: hasReport, preparing: preparing, preparingLabel: preparingLabel,
+                          refreshable: tab != .budget, opaqueNavBar: tab != .budget) {
             if tab == .budget {
                 if let presentedBudget, let document = store.document {
                     BudgetSurface(
@@ -525,14 +532,21 @@ private struct LedgerTab: View {
         }
     }
 
+    private var loadingLayout: LedgerLoadingLayout {
+        switch tab {
+        case .income: .income(includeControlBar: store.document == nil)
+        case .balance: .balance(includeControlBar: store.document == nil)
+        case .budget: .budget
+        case .journal: .journal
+        }
+    }
+
     @ViewBuilder private var openingPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            switch store.state {
-            case .starting, .opening:
-                LedgerLoadingLabel(title: "Opening ledger…")
-            case .ready, .stale:
-                LedgerLoadingLabel(title: "Preparing report…")
-            case .empty:
+        switch store.state {
+        case .starting, .opening, .ready, .stale:
+            LedgerLoadingSkeleton(layout: loadingLayout)
+        case .empty:
+            VStack(alignment: .leading, spacing: 8) {
                 Text("No ledger open").font(.headline)
                 Text("Choose your ledger folder in Files.").font(.subheadline).foregroundStyle(LedgerStyle.muted)
                 HStack(spacing: 12) {
@@ -549,7 +563,12 @@ private struct LedgerTab: View {
                     }
                 }
                 .padding(.top, 4)
-            case .failed(let message):
+            }
+            .font(.subheadline)
+            .padding(.horizontal, LedgerStyle.margin)
+            .padding(.top, 16)
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Couldn’t open ledger").font(.headline)
                 Text(message).font(.subheadline).foregroundStyle(LedgerStyle.muted)
                 HStack(spacing: 12) {
@@ -557,10 +576,10 @@ private struct LedgerTab: View {
                     Button(action: openFolder) { Text("Choose Folder").frame(minHeight: 44) }
                 }
             }
+            .font(.subheadline)
+            .padding(.horizontal, LedgerStyle.margin)
+            .padding(.top, 16)
         }
-        .font(.subheadline)
-        .padding(.horizontal, LedgerStyle.margin)
-        .padding(.top, 16)
     }
 
     private var sourceMenu: some View {
@@ -692,8 +711,14 @@ private struct LedgerTab: View {
 
     @ViewBuilder private var writeStatus: some View {
         if case .stale = store.state {
-            LedgerStatusPanel(message: "Changes are unavailable until the ledger reloads successfully. Your draft is kept open.", store: store, retry: true)
-                .padding(.horizontal, LedgerStyle.margin)
+            LedgerStatusPanel(
+                title: "Changes are unavailable",
+                detail: "Reload the ledger successfully to save. Your draft is kept open.",
+                store: store,
+                retry: true
+            )
+            .padding(.horizontal, LedgerStyle.margin)
+            .padding(.bottom, 6)
         }
     }
 
@@ -800,7 +825,7 @@ private struct AccountPage: View {
         let report = snapshot?.report
         let activePeriod = snapshot?.request.scope.period ?? period
         let name = LedgerAccountNames.short(route.path)
-        LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request) {
+        LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request, preparingLabel: "Preparing account…") {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if balance {
@@ -841,8 +866,7 @@ private struct AccountPage: View {
                             open(tx, report.format)
                         }
                     } else {
-                        LedgerLoadingLabel(title: "Preparing account…")
-                            .padding(.horizontal, LedgerStyle.margin)
+                        LedgerLoadingSkeleton(layout: .account)
                     }
                 }
                 .scrollTargetLayout()
@@ -899,14 +923,46 @@ private struct LedgerNavBarStyle: ViewModifier {
 }
 
 private struct LedgerPage<Content: View>: View {
+    private enum OverlayMode: Equatable {
+        case none
+        case coldStart
+        case refresh(String)
+        case stale(String, busy: Bool)
+    }
+
     let store: LedgerStore
     let hasReport: Bool
     let preparing: Bool
+    var preparingLabel = "Preparing report…"
     var refreshable = true
     var opaqueNavBar = true
     @ViewBuilder var content: Content
 
+    private var overlayMode: OverlayMode {
+        if !hasReport {
+            switch store.state {
+            case .starting, .opening:
+                return .coldStart
+            case .ready, .stale:
+                return .refresh(preparingLabel)
+            case .empty, .failed:
+                return .none
+            }
+        }
+        if case .stale(let message) = store.state {
+            return .stale(message, busy: store.isBusy)
+        }
+        if store.isBusy {
+            return .refresh("Updating ledger…")
+        }
+        if preparing {
+            return .refresh(preparingLabel)
+        }
+        return .none
+    }
+
     var body: some View {
+        let mode = overlayMode
         Group {
             if refreshable {
                 content
@@ -916,78 +972,53 @@ private struct LedgerPage<Content: View>: View {
                 content
             }
         }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(LedgerStyle.background.ignoresSafeArea())
-            .overlay(alignment: .bottom) {
-                if hasReport {
-                    status.padding(.horizontal, LedgerStyle.margin).padding(.bottom, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LedgerStyle.background.ignoresSafeArea())
+        .overlay {
+            ZStack {
+                if case .coldStart = mode {
+                    VStack {
+                        Spacer()
+                        LedgerColdStartCard()
+                        Spacer()
+                        Spacer().frame(height: 44)
+                    }
+                    .padding(.horizontal, LedgerStyle.margin)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            #if os(iOS)
-            .modifier(LedgerNavBarStyle(opaque: opaqueNavBar))
-            #endif
-    }
-
-    @ViewBuilder private var status: some View {
-        if case .stale(let message) = store.state {
-            LedgerStatusPanel(message: "Couldn’t reload ledger. Showing the last loaded report. Changes are unavailable.\n" + message,
-                              store: store, busy: store.isBusy, retry: true)
-        } else if store.isBusy {
-            LedgerStatusPanel(message: "Updating ledger… Showing the last loaded report.", store: store, busy: true)
-        } else if preparing {
-            LedgerStatusPanel(message: "Preparing report…", store: store, busy: true)
+            .animation(.snappy(duration: 0.24), value: mode)
         }
-    }
-}
-
-private struct LedgerStatusPanel: View {
-    var message: String
-    let store: LedgerStore
-    var busy = false
-    var retry = false
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                label.fixedSize()
-                if retry { retryButton }
+        .overlay(alignment: .bottom) {
+            ZStack {
+                switch mode {
+                case .refresh(let title):
+                    LedgerRefreshPill(title: title)
+                        .transition(
+                            .move(edge: .bottom)
+                                .combined(with: .opacity)
+                                .combined(with: .scale(scale: 0.94))
+                        )
+                case .stale(let message, let busy):
+                    LedgerStatusPanel(
+                        title: "Couldn’t reload ledger",
+                        detail: "Showing the last loaded report. Changes are unavailable. \(message)",
+                        store: store,
+                        busy: busy,
+                        retry: true
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                case .none, .coldStart:
+                    EmptyView()
+                }
             }
-            VStack(alignment: .leading, spacing: 6) {
-                label
-                if retry { retryButton }
-            }
+            .padding(.horizontal, LedgerStyle.margin)
+            .padding(.bottom, 10)
+            .animation(.snappy(duration: 0.24), value: mode)
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .frame(maxWidth: LedgerStyle.readableWidth, alignment: .leading)
-        .ledgerPanel(radius: 10)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var label: some View {
-        HStack(alignment: .top, spacing: 8) {
-            if busy { ProgressView().accessibilityHidden(true) }
-            Text(message).font(.footnote).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var retryButton: some View {
-        Button { Task { await store.retry() } } label: {
-            Text("Retry").font(.footnote.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
-        }
-        .disabled(store.isBusy)
-    }
-}
-
-private struct LedgerLoadingLabel: View {
-    var title: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ProgressView().accessibilityHidden(true)
-            Text(title).font(.footnote).foregroundStyle(LedgerStyle.muted)
-        }
-        .frame(minHeight: 44)
-        .accessibilityElement(children: .combine)
+        #if os(iOS)
+        .modifier(LedgerNavBarStyle(opaque: opaqueNavBar))
+        #endif
     }
 }
 
