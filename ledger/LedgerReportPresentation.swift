@@ -31,6 +31,76 @@ struct LedgerAmountPreview: Equatable, Sendable {
     }
 }
 
+/// Flattens an account tree for overview tables, collapsing single-child chains
+/// beneath the section root into a single breadcrumb row when the parent has no
+/// direct balance or gain of its own.
+struct LedgerAccountTableRow: Identifiable, Sendable {
+    var node: LedgerAccountRow
+    var depth: Int
+    var segments: [String]
+    var collapsedPaths: [String]
+
+    var id: String { node.path }
+    var label: String { segments.joined(separator: " › ") }
+}
+
+enum LedgerAccountTableRows {
+    static func make(
+        root: LedgerAccountRow,
+        defaults: Set<String>,
+        overrides: [String: Bool]
+    ) -> [LedgerAccountTableRow] {
+        var rows: [LedgerAccountTableRow] = []
+
+        func collapse(_ node: LedgerAccountRow) -> (node: LedgerAccountRow, segments: [String], paths: [String]) {
+            var current = node
+            var segments = [node.label]
+            var paths = [node.path]
+            while current.children.count == 1,
+                  let onlyChild = current.children.first,
+                  !current.hasDirectActivity,
+                  current.totals == onlyChild.totals,
+                  current.gains == onlyChild.gains {
+                current = onlyChild
+                segments.append(onlyChild.label)
+                paths.append(onlyChild.path)
+            }
+            return (current, segments, paths)
+        }
+
+        func append(_ node: LedgerAccountRow, depth: Int) {
+            let resolved: (node: LedgerAccountRow, segments: [String], paths: [String]) =
+                depth == 0 ? (node, [node.label], [node.path]) : collapse(node)
+            let row = LedgerAccountTableRow(
+                node: resolved.node,
+                depth: depth,
+                segments: resolved.segments,
+                collapsedPaths: resolved.paths
+            )
+            rows.append(row)
+            if !isCollapsed(row, defaults: defaults, overrides: overrides) {
+                for child in resolved.node.children {
+                    append(child, depth: depth + 1)
+                }
+            }
+        }
+
+        append(root, depth: 0)
+        return rows
+    }
+
+    static func isCollapsed(
+        _ row: LedgerAccountTableRow,
+        defaults: Set<String>,
+        overrides: [String: Bool]
+    ) -> Bool {
+        for path in row.collapsedPaths.reversed() {
+            if let override = overrides[path] { return override }
+        }
+        return row.collapsedPaths.contains { defaults.contains($0) }
+    }
+}
+
 /// Resolves which currencies a Balance Sheet chart plots, supporting smart defaults
 /// (multi-line in Units, all cash currencies in Cost/Market, target currency in CAD/USD)
 /// and user-selected subsets.

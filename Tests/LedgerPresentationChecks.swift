@@ -20,6 +20,7 @@ struct LedgerPresentationChecks {
         try transactionSummaries()
         try chartScales()
         try multiCurrencyPresentation()
+        try accountTableCollapsing()
     }
 
     static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
@@ -434,5 +435,132 @@ struct LedgerPresentationChecks {
                   StatementCurrencySelection.pickerLabel(active: ["CAD", "USD", "VEA"], total: 8) == "3 of 8" &&
                   StatementCurrencySelection.pickerLabel(active: allCodes, total: 8) == "All (8)",
                   "Picker label formats single, pair, partial subset, and full selections concisely")
+    }
+
+    private static func accountTableCollapsing() throws {
+        let document = SampleLedger.load(Data("""
+            option "operating_currency" "CAD"
+            2025-01-01 custom "fava-option" "collapse-pattern" "^Equity$"
+            2025-01-01 open Assets:Desjardins:Chequing
+            2025-01-01 open Assets:Canada:TD:Chequing
+            2025-01-01 open Assets:Canada:TD:Savings
+            2025-01-01 open Assets:Deep:One:Two:Leaf
+            2025-01-01 open Assets:Wallet
+            2025-01-01 open Assets:Wallet:Cash
+            2025-01-01 open Assets:Group:Direct
+            2025-01-01 open Assets:Group:Direct:Sub
+            2025-01-01 open Equity:OpeningBalances
+            2025-01-01 open Income:Employer:Salary
+            2025-01-01 open Expenses:Food:Restaurants
+            2025-01-01 open Expenses:Housing:Rent
+            2025-01-01 open Expenses:Housing:Utilities
+
+            2025-02-01 * "Setup"
+              Assets:Desjardins:Chequing  1000 CAD
+              Assets:Canada:TD:Chequing  400 CAD
+              Assets:Canada:TD:Savings  600 CAD
+              Assets:Deep:One:Two:Leaf  250 CAD
+              Assets:Wallet  100 CAD
+              Assets:Wallet:Cash  50 CAD
+              Assets:Group:Direct  80 CAD
+              Assets:Group:Direct:Sub  20 CAD
+              Equity:OpeningBalances  -2500 CAD
+
+            2025-02-05 * "Pay"
+              Assets:Desjardins:Chequing  3000 CAD
+              Income:Employer:Salary  -3000 CAD
+
+            2025-02-10 * "Bills"
+              Expenses:Food:Restaurants  65 CAD
+              Expenses:Housing:Rent  2000 CAD
+              Expenses:Housing:Utilities  100 CAD
+              Assets:Desjardins:Chequing  -2165 CAD
+            """.utf8))
+        try check(document.notices.isEmpty, "Account table collapsing fixture must book cleanly")
+        let period = LedgerPeriod(start: LedgerDates.parse("2025-02-01"), end: LedgerDates.parse("2025-02-28")!)
+        let report = LedgerReports.make(document: document, period: period, mode: .cost, filter: nil)
+
+        struct RowSpec: Equatable {
+            var label: String
+            var depth: Int
+            var path: String
+            var isLeaf: Bool
+        }
+        func specs(_ rows: [LedgerAccountTableRow]) -> [RowSpec] {
+            rows.map { RowSpec(label: $0.label, depth: $0.depth, path: $0.node.path, isLeaf: $0.node.children.isEmpty) }
+        }
+
+        // Balance sheet: Assets
+        let assets = try LedgerChecks.require(report.sections[.assets], "Assets root must exist")
+        let assetRows = LedgerAccountTableRows.make(root: assets, defaults: report.defaultCollapsed, overrides: [:])
+        try check(specs(assetRows) == [
+            RowSpec(label: "Assets", depth: 0, path: "Assets", isLeaf: false),
+            RowSpec(label: "Canada › TD", depth: 1, path: "Assets:Canada:TD", isLeaf: false),
+            RowSpec(label: "Chequing", depth: 2, path: "Assets:Canada:TD:Chequing", isLeaf: true),
+            RowSpec(label: "Savings", depth: 2, path: "Assets:Canada:TD:Savings", isLeaf: true),
+            RowSpec(label: "Deep › One › Two › Leaf", depth: 1, path: "Assets:Deep:One:Two:Leaf", isLeaf: true),
+            RowSpec(label: "Desjardins › Chequing", depth: 1, path: "Assets:Desjardins:Chequing", isLeaf: true),
+            RowSpec(label: "Group › Direct", depth: 1, path: "Assets:Group:Direct", isLeaf: false),
+            RowSpec(label: "Sub", depth: 2, path: "Assets:Group:Direct:Sub", isLeaf: true),
+            RowSpec(label: "Wallet", depth: 1, path: "Assets:Wallet", isLeaf: false),
+            RowSpec(label: "Cash", depth: 2, path: "Assets:Wallet:Cash", isLeaf: true)
+        ], "Single-child chains collapse into breadcrumbs while preserving roots, multi-child branches, and direct-activity parents")
+
+        // Collapsing a single-child prefix before a multi-child branch honors defaults on any path in the chain.
+        let collapsedByIntermediate = LedgerAccountTableRows.make(
+            root: assets,
+            defaults: ["Assets:Canada"],
+            overrides: [:]
+        )
+        try check(!collapsedByIntermediate.contains { $0.node.path == "Assets:Canada:TD:Chequing" } &&
+                  collapsedByIntermediate.contains { $0.label == "Canada › TD" && $0.depth == 1 },
+                  "Default collapse on an intermediate path collapses the merged branch row")
+
+        let expandedOverride = LedgerAccountTableRows.make(
+            root: assets,
+            defaults: ["Assets:Canada"],
+            overrides: ["Assets:Canada:TD": false]
+        )
+        try check(expandedOverride.contains { $0.node.path == "Assets:Canada:TD:Chequing" },
+                  "User override on the merged row's terminal path overrides an intermediate default")
+
+        let intermediateOverride = LedgerAccountTableRows.make(
+            root: assets,
+            defaults: [],
+            overrides: ["Assets:Canada": true]
+        )
+        try check(!intermediateOverride.contains { $0.node.path == "Assets:Canada:TD:Chequing" },
+                  "Existing override on a collapsed intermediate path is respected until toggled")
+
+        // Section root with only one child never merges into its child.
+        let equity = try LedgerChecks.require(report.sections[.equity], "Equity root must exist")
+        let equityDefault = LedgerAccountTableRows.make(root: equity, defaults: report.defaultCollapsed, overrides: [:])
+        try check(specs(equityDefault) == [
+            RowSpec(label: "Equity", depth: 0, path: "Equity", isLeaf: false)
+        ], "Collapsed single-child section root stays a collapsed root header")
+
+        let equityExpanded = LedgerAccountTableRows.make(root: equity, defaults: [], overrides: [:])
+        try check(specs(equityExpanded) == [
+            RowSpec(label: "Equity", depth: 0, path: "Equity", isLeaf: false),
+            RowSpec(label: "Opening Balances", depth: 1, path: "Equity:OpeningBalances", isLeaf: true)
+        ], "Expanded section root does not merge with its single child")
+
+        // Income statement: Income & Expenses
+        let income = try LedgerChecks.require(report.sections[.income], "Income root must exist")
+        let incomeRows = LedgerAccountTableRows.make(root: income, defaults: [], overrides: [:])
+        try check(specs(incomeRows) == [
+            RowSpec(label: "Income", depth: 0, path: "Income", isLeaf: false),
+            RowSpec(label: "Employer › Salary", depth: 1, path: "Income:Employer:Salary", isLeaf: true)
+        ], "Income overview collapses single-child subaccount chains beneath the Income root")
+
+        let expenses = try LedgerChecks.require(report.sections[.expenses], "Expenses root must exist")
+        let expenseRows = LedgerAccountTableRows.make(root: expenses, defaults: [], overrides: [:])
+        try check(specs(expenseRows) == [
+            RowSpec(label: "Expenses", depth: 0, path: "Expenses", isLeaf: false),
+            RowSpec(label: "Food › Restaurants", depth: 1, path: "Expenses:Food:Restaurants", isLeaf: true),
+            RowSpec(label: "Housing", depth: 1, path: "Expenses:Housing", isLeaf: false),
+            RowSpec(label: "Rent", depth: 2, path: "Expenses:Housing:Rent", isLeaf: true),
+            RowSpec(label: "Utilities", depth: 2, path: "Expenses:Housing:Utilities", isLeaf: true)
+        ], "Expenses overview collapses single-child groups while keeping multi-child groups expandable")
     }
 }

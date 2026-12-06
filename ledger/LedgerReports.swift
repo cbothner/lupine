@@ -6,6 +6,7 @@ struct LedgerAccountRow: Identifiable, Sendable {
     let gains: LedgerTotals
     let children: [LedgerAccountRow]
     let currencies: Set<String>
+    var hasDirectActivity = false
 
     var id: String { path }
     var label: String { LedgerAccountNames.short(path) }
@@ -250,11 +251,13 @@ enum LedgerReports {
         var subtotals: [String: LedgerTotals] = [:]
         var subgains: [String: LedgerTotals] = [:]
         var childPaths: [String: Set<String>] = [:]
+        var directPaths: Set<String> = []
         let activePaths = Set(accounts.keys).union(gains.keys)
         for account in activePaths {
             let total = accounts[account, default: .init()]
             let gain = gains[account, default: .init()]
             guard !total.values.isEmpty || !gain.values.isEmpty else { continue }
+            directPaths.insert(account)
             var lineage = ""
             for component in account.split(separator: ":") {
                 let next = lineage.isEmpty ? String(component) : lineage + ":" + component
@@ -270,7 +273,8 @@ enum LedgerReports {
             let totals = subtotals[path, default: .init()]
             let gains = subgains[path, default: .init()]
             let currencies = children.reduce(into: Set(totals.values.keys)) { $0.formUnion($1.currencies) }
-            return .init(path: path, totals: totals, gains: gains, children: children, currencies: currencies)
+            return .init(path: path, totals: totals, gains: gains, children: children, currencies: currencies,
+                         hasDirectActivity: directPaths.contains(path))
         }
         for category in LedgerCategory.allCases { report.sections[category] = node(document.root(for: category)) }
         report.defaultCollapsed = document.presentation.collapsed(in: Set(childPaths.keys))

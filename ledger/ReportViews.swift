@@ -867,15 +867,17 @@ struct AccountTable: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.displayScale) private var scale
 
-    private func collapsed(_ path: String) -> Bool { overrides[path] ?? defaults.contains(path) }
+    private func collapsed(_ row: LedgerAccountTableRow) -> Bool {
+        LedgerAccountTableRows.isCollapsed(row, defaults: defaults, overrides: overrides)
+    }
 
     var body: some View {
-        let rows = visibleRows
+        let rows = LedgerAccountTableRows.make(root: root, defaults: defaults, overrides: overrides)
         let multi = root.currencies.count > 1
         let currency = root.currencies.count == 1 ? root.currencies.first : preferred
         let step: CGFloat = typeSize.isAccessibilitySize ? 6 : 14
 
-        ForEach(rows, id: \.node.path) { row in
+        ForEach(rows) { row in
             let isRoot = row.depth == 0
             let clampedDepth = min(5, row.depth)
             let indent = CGFloat(max(0, clampedDepth - 1)) * step
@@ -893,9 +895,9 @@ struct AccountTable: View {
                         Color.clear.frame(width: indent, height: 1)
                             .accessibilityHidden(true)
                     }
-                    disclosure(row.node, isRoot: isRoot)
+                    disclosure(row, isRoot: isRoot)
                     Button { openAccount(row.node.path) } label: {
-                        AccountTableLabel(node: row.node, sign: sign, isRoot: isRoot, preferred: currency, showCode: multi || isRoot)
+                        AccountTableLabel(row: row, sign: sign, isRoot: isRoot, preferred: currency, showCode: multi || isRoot)
                     }
                     .buttonStyle(LedgerPress())
                     .accessibilityAddTraits(isRoot ? .isHeader : [])
@@ -920,7 +922,7 @@ struct AccountTable: View {
                     }
                 }
                 .background(isRoot ? LedgerStyle.surface : Color.clear)
-                if isRoot && (row.node.children.isEmpty || collapsed(row.node.path)) {
+                if isRoot && (row.node.children.isEmpty || collapsed(row)) {
                     LedgerRule()
                 }
             }
@@ -928,13 +930,13 @@ struct AccountTable: View {
         }
     }
 
-    @ViewBuilder private func disclosure(_ node: LedgerAccountRow, isRoot: Bool) -> some View {
+    @ViewBuilder private func disclosure(_ row: LedgerAccountTableRow, isRoot: Bool) -> some View {
         let rowHeight: CGFloat = isRoot ? 33 : 30
-        if node.children.isEmpty {
+        if row.node.children.isEmpty {
             Color.clear.frame(width: isRoot ? 4 : 18, height: 1).accessibilityHidden(true)
         } else {
-            let isClosed = collapsed(node.path)
-            Button { overrides[node.path] = !isClosed } label: {
+            let isClosed = collapsed(row)
+            Button { overrides[row.node.path] = !isClosed } label: {
                 Image(systemName: isClosed ? "chevron.right" : "chevron.down")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(isRoot ? LedgerStyle.muted : LedgerStyle.faint)
@@ -942,29 +944,21 @@ struct AccountTable: View {
                     .contentShape(Rectangle().inset(by: -6))
             }
             .buttonStyle(LedgerPress())
-            .accessibilityLabel("\(isClosed ? "Expand" : "Collapse") \(node.label)")
+            .accessibilityLabel("\(isClosed ? "Expand" : "Collapse") \(row.label)")
             .accessibilityValue(isClosed ? "Collapsed" : "Expanded")
         }
-    }
-
-    private var visibleRows: [(node: LedgerAccountRow, depth: Int)] {
-        var rows: [(LedgerAccountRow, Int)] = []
-        func append(_ node: LedgerAccountRow, depth: Int) {
-            rows.append((node, depth))
-            if !collapsed(node.path) { for child in node.children { append(child, depth: depth + 1) } }
-        }
-        append(root, depth: 0)
-        return rows
     }
 }
 
 private struct AccountTableLabel: View {
-    let node: LedgerAccountRow
+    let row: LedgerAccountTableRow
     let sign: Decimal
     let isRoot: Bool
     let preferred: String?
     let showCode: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var node: LedgerAccountRow { row.node }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -987,10 +981,30 @@ private struct AccountTableLabel: View {
     }
 
     private var name: some View {
-        Text(verbatim: node.label)
-            .font(isRoot ? .subheadline.weight(.semibold) : .footnote.weight(node.children.isEmpty ? .regular : .medium))
-            .foregroundStyle(LedgerStyle.ink)
+        nameText
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var nameText: Text {
+        let font: Font = isRoot ? .subheadline.weight(.semibold) : .footnote.weight(node.children.isEmpty ? .regular : .medium)
+        guard row.segments.count > 1 else {
+            return Text(verbatim: row.segments.first ?? node.label)
+                .font(font)
+                .foregroundStyle(LedgerStyle.ink)
+        }
+        let separator = Text(verbatim: " › ")
+            .font(font)
+            .foregroundStyle(LedgerStyle.faint)
+        var result = Text(verbatim: row.segments[0])
+            .font(font)
+            .foregroundStyle(LedgerStyle.ink)
+        for segment in row.segments.dropFirst() {
+            let part = Text(verbatim: segment)
+                .font(font)
+                .foregroundStyle(LedgerStyle.ink)
+            result = Text("\(result)\(separator)\(part)")
+        }
+        return result
     }
 
     private var values: some View {
