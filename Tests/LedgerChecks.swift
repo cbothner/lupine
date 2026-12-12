@@ -260,6 +260,47 @@ struct LedgerChecks {
         try check(afterFailures == after, "failed changes leave disk untouched")
         let reloaded = try LedgerFiles.load(folder: folder)
         try check(reloaded.transactions.contains { $0.narration == "Quick add" }, "append booked after reload")
+
+        // Balance assertions: passing assertion, failing assertion (allowed), and invalid directive (rejected).
+        let cashBeforeFeb16 = LedgerDraft.ledgerBalance(
+            for: "Assets:Cash",
+            currency: "CAD",
+            before: LedgerDates.parse("2025-02-16")!,
+            in: reloaded
+        )
+        let passingLine = try require(LedgerDraft.formatBalanceAssertion(
+            date: LedgerDates.parse("2025-02-16")!,
+            account: "Assets:Cash",
+            quantity: LedgerDraft.formatQuantity(abs(cashBeforeFeb16), places: 2, decimalSeparator: "."),
+            negative: cashBeforeFeb16 < 0,
+            currency: "CAD",
+            decimalSeparator: "."
+        ), "formatted passing balance assertion")
+        let afterPass = try LedgerFiles.save(.appendBalance(path: reloaded.root, text: passingLine), in: folder, document: reloaded)
+        try check(afterPass.balanceAssertions.contains { $0.account == "Assets:Cash" && $0.passed },
+                  "passing balance assertion saved and passes")
+
+        let failingLine = try require(LedgerDraft.formatBalanceAssertion(
+            date: LedgerDates.parse("2025-02-17")!,
+            account: "Assets:Cash",
+            quantity: "999999.00",
+            negative: false,
+            currency: "CAD",
+            tolerance: "0.05",
+            decimalSeparator: "."
+        ), "formatted failing balance assertion with tolerance")
+        try check(failingLine == "2025-02-17 balance Assets:Cash  999999.00 ~ 0.05 CAD",
+                  "balance assertion with tolerance formats cleanly")
+        let afterFail = try LedgerFiles.save(.appendBalance(path: afterPass.root, text: failingLine), in: folder, document: afterPass)
+        try check(afterFail.balanceAssertions.contains { $0.account == "Assets:Cash" && !$0.passed && $0.tolerance == Decimal(string: "0.05") },
+                  "failing balance assertion is still saved with mismatch recorded")
+
+        try expectFailure("invalid balance directive") {
+            try LedgerFiles.save(.appendBalance(path: afterFail.root, text: "2025-02-18 balance Assets:Cash  notanumber CAD"), in: folder, document: afterFail)
+        }
+        try expectFailure("non-balance directive rejected by appendBalance") {
+            try LedgerFiles.save(.appendBalance(path: afterFail.root, text: "2025-02-18 * \"Sneaky\"\n  Expenses:Groceries  1 CAD\n  Assets:Cash  -1 CAD"), in: folder, document: afterFail)
+        }
     }
 
     static func additionalFeatures() throws {
@@ -617,6 +658,34 @@ struct LedgerChecks {
                   edited.tags == ["#trip-2026", "^receipt-9", "#reimbursable"] &&
                   formatted.contains("  time: \"18:30\"\n"),
                   "edit round-trip preserves flag, metadata, deduplicates tags, and appends new tag")
+
+        // Balance assertion formatting edge cases (comma decimal separator, negative zero, invalid account).
+        let commaBal = LedgerDraft.formatBalanceAssertion(
+            date: LedgerDates.parse("2026-03-01")!,
+            account: "Liabilities:Card",
+            quantity: "42,50",
+            negative: true,
+            currency: "CAD",
+            decimalSeparator: ","
+        )
+        try check(commaBal == "2026-03-01 balance Liabilities:Card  -42.50 CAD", "comma decimal separator normalizes for balance assertion")
+        let negZero = LedgerDraft.formatBalanceAssertion(
+            date: LedgerDates.parse("2026-03-01")!,
+            account: "Liabilities:Card",
+            quantity: "0.00",
+            negative: true,
+            currency: "CAD",
+            decimalSeparator: "."
+        )
+        try check(negZero == "2026-03-01 balance Liabilities:Card  0.00 CAD", "negative zero omits minus sign")
+        try check(LedgerDraft.formatBalanceAssertion(
+            date: LedgerDates.parse("2026-03-01")!,
+            account: nil,
+            quantity: "10.00",
+            negative: false,
+            currency: "CAD",
+            decimalSeparator: "."
+        ) == nil, "missing account is rejected")
     }
 
     @MainActor static func priceUpdates() async throws {

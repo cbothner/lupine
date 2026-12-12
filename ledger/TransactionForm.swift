@@ -1330,3 +1330,578 @@ private extension View {
         #endif
     }
 }
+
+struct BalanceAssertionForm: View {
+    private enum Field: Hashable { case account, amount, currency, tolerance }
+
+    let document: LedgerDocument
+    let sample: Bool
+    let save: (LedgerFiles.Change) async throws -> Void
+    private let defaultCurrency: String
+    private let suggestions: LedgerEntrySuggestions
+
+    @State private var date: Date
+    @State private var account: String?
+    @State private var accountQuery: String
+    @State private var quantity = ""
+    @State private var negative: Bool
+    @State private var currency: String
+    @State private var showingCurrencyPicker = false
+    @State private var tolerance = ""
+    @State private var showingTolerance = false
+    @State private var file: String
+    @State private var error: String?
+    @State private var saving = false
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focus: Field?
+
+    init(document: LedgerDocument, sample: Bool, account: String?, today: Date,
+         save: @escaping (LedgerFiles.Change) async throws -> Void) {
+        self.document = document
+        self.sample = sample
+        self.save = save
+        let defaultDate = LedgerDates.adding(1, to: LedgerDates.calendar.startOfDay(for: today))
+        let initial = LedgerDraft.initialBalanceAccount(in: document, context: account, date: defaultDate)
+        let initialNegative: Bool
+        if let acc = initial.account {
+            let actual = LedgerDraft.ledgerBalance(for: acc, currency: initial.currency, before: defaultDate, in: document)
+            initialNegative = actual < 0 || (actual == 0 && document.category(of: acc)?.displaySign == -1)
+        } else {
+            initialNegative = false
+        }
+        defaultCurrency = initial.currency
+        suggestions = LedgerEntrySuggestions(document: document)
+        _date = State(initialValue: defaultDate)
+        _account = State(initialValue: initial.account)
+        _accountQuery = State(initialValue: initial.account ?? "")
+        _negative = State(initialValue: initialNegative)
+        _currency = State(initialValue: initial.currency)
+        _file = State(initialValue: document.root)
+    }
+
+    private var decimalSeparator: String { Locale.current.decimalSeparator ?? "." }
+
+    private var openAccount: LedgerAccount? {
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        return account.flatMap { document.accounts[$0] }.flatMap { $0.isOpen(on: day) ? $0 : nil }
+    }
+
+    private var accountValid: Bool {
+        openAccount?.accepts(currency) == true
+    }
+
+    private var parsedAmount: (normalized: String, value: Decimal, places: Int)? {
+        LedgerDraft.parseNormalizedDecimal(quantity, decimalSeparator: decimalSeparator)
+    }
+
+    private var parsedTolerance: Decimal? {
+        let trimmed = tolerance.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        return LedgerDraft.parseNormalizedDecimal(trimmed, decimalSeparator: decimalSeparator)?.value
+    }
+
+    private var toleranceValid: Bool {
+        let trimmed = tolerance.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return true }
+        return (parsedTolerance ?? -1) >= 0
+    }
+
+    private var canSave: Bool {
+        accountValid && parsedAmount != nil && toleranceValid
+    }
+
+    private var currentLedgerBalance: Decimal? {
+        guard let account, accountValid else { return nil }
+        return LedgerDraft.ledgerBalance(for: account, currency: currency, before: date, in: document)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            formPanel
+                            if !showingTolerance && tolerance.isEmpty {
+                                addToleranceButton
+                            }
+                        }
+
+                        if let actual = currentLedgerBalance {
+                            comparisonPanel(actual: actual)
+                        }
+
+                        if let error {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.circle.fill").font(.caption)
+                                Text(error).font(.footnote)
+                            }
+                            .foregroundStyle(LedgerStyle.clay)
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LedgerStyle.peach, in: RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        destination
+                    }
+                    .padding(LedgerStyle.margin)
+                    .frame(maxWidth: 620)
+                    .frame(maxWidth: .infinity)
+                }
+                .onChange(of: focus) { old, field in
+                    if old == .tolerance && field != .tolerance && tolerance.trimmingCharacters(in: .whitespaces).isEmpty {
+                        showingTolerance = false
+                    }
+                    if showingCurrencyPicker && field != .currency && field != nil {
+                        showingCurrencyPicker = false
+                    }
+                    if let field {
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(field, anchor: .top) }
+                    }
+                }
+                .onChange(of: showingCurrencyPicker) { _, open in
+                    if open {
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(Field.currency, anchor: .top) }
+                    }
+                }
+                #if os(iOS)
+                .safeAreaInset(edge: .bottom, spacing: 0) { keyboardBar }
+                .task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if !Task.isCancelled, focus == nil {
+                        focus = accountValid ? .amount : .account
+                    }
+                }
+                #else
+                .defaultFocus($focus, accountValid ? .amount : .account)
+                #endif
+            }
+            .scrollDismissesKeyboard(.never)
+            .foregroundStyle(LedgerStyle.ink)
+            .background(LedgerStyle.background.ignoresSafeArea())
+            .ledgerNavigationTitle("Balance Assertion")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if saving { ProgressView() }
+                    else {
+                        Button("Save", action: submit)
+                            .fontWeight(.semibold)
+                            .disabled(!canSave)
+                    }
+                }
+            }
+            .disabled(saving)
+        }
+        .tint(LedgerStyle.accent)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private var formPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                fieldLabel("Date")
+                Spacer(minLength: 0)
+                DatePicker("Date", selection: $date, displayedComponents: .date)
+                    .labelsHidden()
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+
+            LedgerRule().padding(.leading, 12)
+
+            accountSection
+
+            LedgerRule().padding(.leading, 12)
+
+            amountSection
+
+            if showingTolerance || !tolerance.isEmpty {
+                LedgerRule().padding(.leading, 12)
+                toleranceRow
+            }
+        }
+        .ledgerPanel(radius: 10)
+    }
+
+    @ViewBuilder private var accountSection: some View {
+        let validAccount = openAccount != nil
+        HStack(spacing: 10) {
+            fieldLabel("Account")
+            TextField("Assets:Checking", text: Binding(
+                get: { accountQuery },
+                set: { next in
+                    accountQuery = next
+                    let day = LedgerDates.calendar.startOfDay(for: date)
+                    if let exact = document.accounts[next], exact.isOpen(on: day) {
+                        selectAccount(exact.name)
+                    } else {
+                        account = nil
+                    }
+                }
+            ))
+            .font(.system(.subheadline, design: .monospaced))
+            .focused($focus, equals: .account)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            .submitLabel(.next)
+            .onSubmit {
+                if !validAccount, let first = suggestions.accountMatches(accountQuery, on: date).first {
+                    selectAccount(first)
+                }
+                focus = .amount
+            }
+            if !accountQuery.isEmpty {
+                Button {
+                    accountQuery = ""
+                    account = nil
+                    focus = .account
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(LedgerStyle.faint)
+                        .frame(width: 28, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LedgerPress())
+                .accessibilityLabel("Clear account")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 40)
+        .id(Field.account)
+
+        if focus == .account, !validAccount {
+            let matches = suggestions.accountMatches(accountQuery, on: date)
+            if matches.isEmpty {
+                Text(accountQuery.trimmingCharacters(in: .whitespaces).isEmpty
+                     ? "No open accounts for this date"
+                     : "No matching accounts for this date")
+                    .font(.caption)
+                    .foregroundStyle(LedgerStyle.muted)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(accountQuery.trimmingCharacters(in: .whitespaces).isEmpty ? "Suggested accounts" : "Matching accounts")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(LedgerStyle.faint)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .padding(.bottom, 4)
+                    ForEach(matches.prefix(6), id: \.self) { match in
+                        Button {
+                            selectAccount(match)
+                            focus = .amount
+                        } label: {
+                            HStack(spacing: 8) {
+                                LedgerAccountPath(path: match)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(LedgerStyle.ink)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 4)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(LedgerPress())
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+        } else if let openAccount, !openAccount.accepts(currency) {
+            Text("\(openAccount.name) does not allow \(currency).")
+                .font(.caption)
+                .foregroundStyle(LedgerStyle.clay)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+        }
+    }
+
+    @ViewBuilder private var amountSection: some View {
+        let restricted = account.flatMap { document.accounts[$0]?.currencies } ?? []
+        let isLocked = restricted.count == 1
+
+        HStack(spacing: 8) {
+            fieldLabel("Balance")
+            Button {
+                negative.toggle()
+            } label: {
+                Text(verbatim: negative ? "−" : "+")
+                    .font(.subheadline.weight(.semibold).monospaced())
+                    .foregroundStyle(negative ? LedgerStyle.clay : LedgerStyle.positive)
+                    .frame(width: 30, height: 26)
+                    .background(negative ? LedgerStyle.peach : LedgerStyle.mint, in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle().inset(by: -6))
+            }
+            .buttonStyle(LedgerPress())
+            .accessibilityLabel(negative ? "Negative balance" : "Positive balance")
+            .accessibilityHint("Switch sign")
+
+            TextField("0.00", text: $quantity)
+                .font(.subheadline.weight(.medium).monospacedDigit())
+                .focused($focus, equals: .amount)
+                .ledgerDecimalInput()
+                .accessibilityLabel("Balance amount")
+                .submitLabel(.done)
+                .onSubmit { focus = nil }
+                .onChange(of: quantity) { _, new in
+                    if let sign = new.first, ["-", "−", "+"].contains(sign) {
+                        negative = sign != "+"
+                        quantity = String(new.dropFirst())
+                    }
+                }
+
+            Button {
+                showingCurrencyPicker.toggle()
+                focus = showingCurrencyPicker ? .currency : nil
+            } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: currency)
+                        .font(.system(.caption, design: .monospaced).weight(.medium))
+                    if !isLocked {
+                        Image(systemName: showingCurrencyPicker ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(showingCurrencyPicker ? LedgerStyle.accent : LedgerStyle.faint)
+                    }
+                }
+                .foregroundStyle(showingCurrencyPicker ? LedgerStyle.accent : LedgerStyle.ink)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(showingCurrencyPicker ? LedgerStyle.accentTint : LedgerStyle.inset, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle().inset(by: -4))
+            }
+            .buttonStyle(LedgerPress())
+            .disabled(isLocked)
+            .accessibilityLabel("Balance currency: \(currency)")
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 42)
+        .id(Field.amount)
+
+        if showingCurrencyPicker {
+            let accountDetails = account.flatMap { document.accounts[$0] }
+            let choices = suggestions.currencyChoices(for: account, preferred: defaultCurrency, extra: [currency])
+            let recent = suggestions.recentCurrencies(for: account)
+            PostingCurrencyPicker(
+                current: currency,
+                accountLabel: account.map(LedgerAccountNames.short),
+                choices: choices,
+                recentForAccount: recent,
+                siblingCurrencies: [],
+                allowsCustom: accountDetails?.currencies.isEmpty ?? true,
+                searchFocus: $focus,
+                focusValue: .currency,
+                select: { chosen in
+                    currency = chosen
+                    showingCurrencyPicker = false
+                    focus = .amount
+                },
+                close: {
+                    showingCurrencyPicker = false
+                    if focus == .currency { focus = nil }
+                }
+            )
+            .id(Field.currency)
+        }
+    }
+
+    private var toleranceRow: some View {
+        HStack(spacing: 8) {
+            fieldLabel("Tolerance")
+            Text(verbatim: "~")
+                .font(.subheadline.weight(.medium).monospaced())
+                .foregroundStyle(LedgerStyle.muted)
+            TextField("0.01", text: $tolerance)
+                .font(.subheadline.monospacedDigit())
+                .focused($focus, equals: .tolerance)
+                .ledgerDecimalInput()
+                .accessibilityLabel("Tolerance amount")
+                .submitLabel(.done)
+                .onSubmit { focus = nil }
+            Text(verbatim: currency)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(LedgerStyle.faint)
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 40)
+        .id(Field.tolerance)
+    }
+
+    private var addToleranceButton: some View {
+        Button {
+            showingTolerance = true
+            focus = .tolerance
+        } label: {
+            HStack(spacing: 4) {
+                Text(verbatim: "~")
+                    .font(.caption.weight(.semibold))
+                Text("Add tolerance")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(LedgerStyle.muted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle().inset(by: -6))
+        }
+        .buttonStyle(LedgerPress())
+    }
+
+    private func comparisonPanel(actual: Decimal) -> some View {
+        let entered: Decimal? = parsedAmount.map { negative ? -$0.value : $0.value }
+        let effectiveTolerance: Decimal = if let explicit = parsedTolerance, explicit >= 0 {
+            explicit
+        } else if let places = parsedAmount?.places, places > 0 {
+            Decimal(sign: .plus, exponent: -places, significand: 1) * document.booking.toleranceMultiplier * 2
+        } else {
+            0
+        }
+        let difference = entered.map { $0 - actual }
+        let matches = difference.map { abs($0) <= effectiveTolerance }
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Ledger balance")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(LedgerStyle.muted)
+                LedgerAmountText(amount: .init(number: actual, currency: currency),
+                                 showCode: true, signed: false,
+                                 tint: LedgerStyle.ink, font: .subheadline.weight(.medium))
+            }
+            Spacer(minLength: 6)
+            if let matches, let difference {
+                if matches {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill").font(.caption2)
+                        Text("Matches").font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(LedgerStyle.positive)
+                } else {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("Off by")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(LedgerStyle.clay)
+                        LedgerAmountText(amount: .init(number: difference, currency: currency),
+                                         showCode: true, signed: true,
+                                         tint: LedgerStyle.clay, font: .caption.weight(.semibold))
+                    }
+                }
+            }
+            if entered == nil || matches == false {
+                Button {
+                    applyLedgerBalance(actual)
+                } label: {
+                    Text("Use")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(LedgerStyle.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(LedgerStyle.accentTint, in: Capsule())
+                }
+                .buttonStyle(LedgerPress())
+                .accessibilityLabel("Use current ledger balance")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .ledgerPanel(radius: 10)
+    }
+
+    private func selectAccount(_ name: String) {
+        account = name
+        accountQuery = name
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        let inferred = LedgerDraft.initialBalanceAccount(in: document, context: name, date: day)
+        currency = inferred.currency
+        let actual = LedgerDraft.ledgerBalance(for: name, currency: currency, before: date, in: document)
+        if quantity.isEmpty {
+            negative = actual < 0 || (actual == 0 && document.category(of: name)?.displaySign == -1)
+        }
+    }
+
+    private func applyLedgerBalance(_ actual: Decimal) {
+        negative = actual < 0
+        let places = document.presentation.format.places[currency]
+            ?? document.presentation.format.places["*"]
+            ?? (LedgerFormat.isMoney(currency) ? 2 : nil)
+        quantity = LedgerDraft.formatQuantity(abs(actual), places: places, decimalSeparator: decimalSeparator)
+    }
+
+    private func fieldLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(LedgerStyle.muted)
+            .frame(width: 64, alignment: .leading)
+    }
+
+    private var destination: some View {
+        HStack(spacing: 6) {
+            Image(systemName: sample ? "book.closed" : "doc.text").accessibilityHidden(true)
+            if document.files.count > 1 && !sample {
+                Menu {
+                    Picker("Save to", selection: $file) { ForEach(document.files, id: \.self) { Text(verbatim: $0).tag($0) } }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(verbatim: file)
+                        Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold))
+                    }
+                }
+                .accessibilityLabel("Save to \(file)")
+            } else {
+                Text(verbatim: sample ? "Sample ledger" : file)
+            }
+        }
+        .font(.system(.caption2, design: .monospaced))
+        .foregroundStyle(LedgerStyle.faint)
+        .padding(.leading, 2)
+    }
+
+    #if os(iOS)
+    @ViewBuilder private var keyboardBar: some View {
+        if focus != nil {
+            VStack(spacing: 0) {
+                LedgerRule()
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Done") { focus = nil }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(LedgerStyle.accent)
+                }
+                .padding(.horizontal, LedgerStyle.margin)
+                .padding(.vertical, 8)
+                .background(LedgerStyle.surface)
+            }
+        }
+    }
+    #endif
+
+    private func submit() {
+        guard canSave,
+              let text = LedgerDraft.formatBalanceAssertion(
+                date: date,
+                account: account,
+                quantity: quantity,
+                negative: negative,
+                currency: currency,
+                tolerance: showingTolerance ? tolerance : "",
+                decimalSeparator: decimalSeparator
+              ) else { return }
+        saving = true
+        error = nil
+        Task {
+            do {
+                try await save(.appendBalance(path: file, text: text))
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                saving = false
+            }
+        }
+    }
+}

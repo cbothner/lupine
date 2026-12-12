@@ -279,6 +279,24 @@ final class LedgerStore {
             }
             return (bytes, updated)
         }
+        if case .appendBalance(_, let text) = change {
+            let clean = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
+            let isolated = Beancount.parse(Data(clean.utf8), path: document.root)
+            guard !clean.contains("\n"), !clean.contains("\0"),
+                  isolated.document.notices.isEmpty, isolated.document.transactions.isEmpty,
+                  isolated.checks.count == 1, case .balance = isolated.checks[0].kind else {
+                throw LedgerFileError("Enter one valid Beancount balance assertion.")
+            }
+            var bytes = bytes
+            let prefix = bytes.isEmpty ? "" : (bytes.last == 10 ? "\n" : "\n\n")
+            let line = bytes.reduce(1) { $0 + ($1 == 10 ? 1 : 0) } + prefix.filter(\.isNewline).count
+            bytes.append(contentsOf: (prefix + clean + "\n").utf8)
+            let updated = SampleLedger.load(bytes)
+            guard updated.balanceAssertions.contains(where: { $0.line == line }) else {
+                throw LedgerFileError("Could not add the balance assertion.")
+            }
+            return (bytes, updated)
+        }
         if case .delete(let source) = change {
             let updatedBytes = try LedgerFiles.removingSourceRange(source, from: bytes)
             let updated = SampleLedger.load(updatedBytes)
@@ -302,7 +320,7 @@ final class LedgerStore {
             entry = text.trimmingCharacters(in: .newlines)
             changedLine = source.line
             bytes.replaceSubrange(source.bytes, with: (entry + (source.original.last == 10 ? "\n" : "")).utf8)
-        case .delete, .editBudget, .appendPrices, .appendEntries:
+        case .delete, .editBudget, .appendPrices, .appendEntries, .appendBalance:
             preconditionFailure("Handled above")
         }
         let isolated = Beancount.parse(Data(entry.utf8), path: document.root)

@@ -417,13 +417,14 @@ private struct LedgerTab: View {
     let saveACBRoots: (Set<String>) -> Void
 
     private enum Sheet: Identifiable {
-        case add(account: String?, source: Int), dates, notices, acbAccounts
+        case add(account: String?, source: Int), addBalance(account: String?, source: Int), dates, notices, acbAccounts
         case transaction(LedgerTransaction, format: LedgerFormat, source: Int)
         case budgetEdit(LedgerBudgetEnvelope, LedgerBudgetMonth, LedgerBudgetReport, source: Int)
 
         var id: String {
             switch self {
             case .add: "add"
+            case .addBalance: "add-balance"
             case .dates: "dates"
             case .notices: "notices"
             case .acbAccounts: "acb-accounts"
@@ -839,15 +840,30 @@ private struct LedgerTab: View {
     }
 
     private func addButton(_ account: String?, source: Int) -> some View {
-        Button {
-            guard source == store.sourceID else { return }
-            sheet = .add(account: account, source: source)
+        Menu {
+            Button {
+                guard source == store.sourceID else { return }
+                sheet = .add(account: account, source: source)
+            } label: {
+                Label("New Transaction", systemImage: "arrow.left.arrow.right")
+            }
+            Button {
+                guard source == store.sourceID else { return }
+                sheet = .addBalance(account: account, source: source)
+            } label: {
+                Label("Balance Assertion", systemImage: "checkmark.seal")
+            }
         } label: {
-            Label("Add transaction", systemImage: "plus")
+            Label("Add", systemImage: "plus")
                 .labelStyle(.iconOnly)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
+        } primaryAction: {
+            guard source == store.sourceID else { return }
+            sheet = .add(account: account, source: source)
         }
+        .accessibilityLabel("Add transaction")
+        .accessibilityHint("Tap to add a transaction, or press and hold for more options.")
         .disabled(!store.canWrite)
     }
 
@@ -856,6 +872,14 @@ private struct LedgerTab: View {
         case .add(let account, let source):
             if source == store.sourceID, let document = store.document {
                 TransactionForm(document: document, sample: store.isSample, account: account) {
+                    try await save($0, sourceID: source)
+                }
+                .environment(\.ledgerFormat, document.presentation.format)
+                .safeAreaInset(edge: .bottom) { writeStatus }
+            }
+        case .addBalance(let account, let source):
+            if source == store.sourceID, let document = store.document {
+                BalanceAssertionForm(document: document, sample: store.isSample, account: account, today: today) {
                     try await save($0, sourceID: source)
                 }
                 .environment(\.ledgerFormat, document.presentation.format)

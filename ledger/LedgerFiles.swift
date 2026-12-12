@@ -25,6 +25,7 @@ enum LedgerFiles {
 
     enum Change: Sendable {
         case append(path: String, text: String)
+        case appendBalance(path: String, text: String)
         case appendEntries(path: String, entries: [String])
         case replace(source: LedgerSource, text: String)
         case delete(source: LedgerSource)
@@ -103,6 +104,9 @@ enum LedgerFiles {
             if case .appendEntries(let path, let entries) = change {
                 return try saveAppendedEntries(path: path, entries: entries, in: folder, document: document, requireComplete: requireComplete)
             }
+            if case .appendBalance(let path, let text) = change {
+                return try saveBalanceAssertion(path: path, text: text, in: folder, document: document, requireComplete: requireComplete)
+            }
             if case .delete(let source) = change {
                 return try deleteTransaction(source: source, in: folder, document: document, requireComplete: requireComplete)
             }
@@ -112,7 +116,7 @@ enum LedgerFiles {
             switch change {
             case .append(let file, let entry): (path, text, original) = (file, entry, nil)
             case .replace(let source, let entry): (path, text, original) = (source.path, entry, source)
-            case .delete, .editBudget, .appendPrices, .appendEntries: preconditionFailure("Handled above")
+            case .delete, .editBudget, .appendPrices, .appendEntries, .appendBalance: preconditionFailure("Handled above")
             }
             guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
             let target = folder.appendingPathComponent(path, isDirectory: false)
@@ -244,6 +248,46 @@ enum LedgerFiles {
             throw LedgerFileError("One or more imported transactions could not be booked.")
         }
         try rejectNewNotices(before: document, after: candidate)
+        try writeVerified(output, matching: snapshot, to: target, inside: folder)
+        return loaded
+    }
+
+    private static func saveBalanceAssertion(path: String, text: String, in folder: URL,
+                                             document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+        guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
+        let target = folder.appendingPathComponent(path, isDirectory: false)
+        guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
+        guard !normalized.isEmpty, !normalized.contains("\n"), !normalized.contains("\0") else {
+            throw LedgerFileError("Enter one valid Beancount balance assertion.")
+        }
+        let parsed = Beancount.parse(Data(normalized.utf8), path: path)
+        guard parsed.document.notices.isEmpty, parsed.document.transactions.isEmpty,
+              parsed.checks.count == 1, case .balance = parsed.checks[0].kind else {
+            throw LedgerFileError("Enter one valid Beancount balance assertion.")
+        }
+        let snapshot = try read(target)
+        let newline = snapshot.range(of: Data([13, 10])) != nil ? "\r\n" : "\n"
+        let separator = snapshot.isEmpty ? "" : snapshot.last == 10 ? newline : newline + newline
+        var output = snapshot
+        output.append(contentsOf: (separator + normalized + newline).utf8)
+        let line = snapshot.reduce(1) { $0 + ($1 == 10 ? 1 : 0) } + separator.filter(\.isNewline).count
+
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let candidate = loaded.document
+        guard let assertion = candidate.balanceAssertions.first(where: { $0.path == path && $0.line == line }) else {
+            if let issue = candidate.notices.first(where: { $0.path == path && $0.line == line }) {
+                throw LedgerFileError(issue.message)
+            }
+            throw LedgerFileError("This file is no longer included or the balance assertion could not be added.")
+        }
+        // A failing balance assertion legitimately produces a mismatch notice at its own line;
+        // still reject any unexpected new notices elsewhere in the ledger.
+        var filteredCandidate = candidate
+        if !assertion.passed {
+            filteredCandidate.notices.removeAll { $0.path == path && $0.line == line }
+        }
+        try rejectNewNotices(before: document, after: filteredCandidate)
         try writeVerified(output, matching: snapshot, to: target, inside: folder)
         return loaded
     }

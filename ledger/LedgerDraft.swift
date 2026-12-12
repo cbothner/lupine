@@ -141,6 +141,55 @@ enum LedgerDraft {
         return ([header] + metadataLines + lines).joined(separator: "\n")
     }
 
+    static func initialBalanceAccount(in document: LedgerDocument, context: String?, date: Date) -> (account: String?, currency: String) {
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        let selected = context.flatMap { document.accounts[$0] }.flatMap { $0.isOpen(on: day) ? $0 : nil }
+        let preferred = document.operatingCurrencies.first ?? "CAD"
+        let currency = inferredCurrency(for: selected, in: document, preferred: preferred) ?? preferred
+        return (selected?.name, currency)
+    }
+
+    static func ledgerBalance(for account: String, currency: String, before date: Date, in document: LedgerDocument) -> Decimal {
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        var total = Decimal.zero
+        for tx in document.transactions {
+            if tx.date >= day { break }
+            for posting in tx.postings where LedgerDocument.contains(posting.account, in: account) {
+                if let units = posting.units, units.currency == currency {
+                    total += units.number
+                }
+            }
+        }
+        return total
+    }
+
+    static func parseNormalizedDecimal(_ raw: String, decimalSeparator: String) -> (normalized: String, value: Decimal, places: Int)? {
+        let number = raw.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: decimalSeparator, with: ".")
+        guard number.range(of: #"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$"#, options: .regularExpression) != nil,
+              let value = Beancount.decimal(number) else { return nil }
+        let normalized = number.hasPrefix(".") ? "0" + number : number.hasSuffix(".") ? String(number.dropLast()) : number
+        let places = normalized.firstIndex(of: ".").map { normalized.distance(from: normalized.index(after: $0), to: normalized.endIndex) } ?? 0
+        return (normalized, value, places)
+    }
+
+    static func formatBalanceAssertion(date: Date, account: String?, quantity: String, negative: Bool,
+                                       currency: String, tolerance: String = "", decimalSeparator: String) -> String? {
+        guard let account, Beancount.validAccount(account), Beancount.validCurrency(currency),
+              let parsed = parseNormalizedDecimal(quantity, decimalSeparator: decimalSeparator) else { return nil }
+        let sign = negative && parsed.value != 0 ? "-" : ""
+        let trimmedTolerance = tolerance.trimmingCharacters(in: .whitespaces)
+        let amountPart: String
+        if trimmedTolerance.isEmpty {
+            amountPart = "\(sign)\(parsed.normalized) \(currency)"
+        } else {
+            guard let parsedTol = parseNormalizedDecimal(trimmedTolerance, decimalSeparator: decimalSeparator),
+                  parsedTol.value >= 0 else { return nil }
+            amountPart = "\(sign)\(parsed.normalized) ~ \(parsedTol.normalized) \(currency)"
+        }
+        return "\(LedgerDates.iso(date)) balance \(account)  \(amountPart)"
+    }
+
     enum Status: Equatable {
         case incomplete
         case invalid
