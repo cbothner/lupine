@@ -292,6 +292,9 @@ private struct AccountRoute: Hashable {
     var scope: ReportScope
     var range: LedgerRange
     var custom: LedgerPeriod
+    var balance: Bool
+    var focusTransactionID: String? = nil
+    var focusDate: Date? = nil
 }
 
 private typealias ReportSnapshot = (request: ReportRequest, report: LedgerReport)
@@ -501,9 +504,20 @@ private struct LedgerTab: View {
                 }
                 .navigationDestination(for: AccountRoute.self) { route in
                     if route.scope.source == store.sourceID {
-                        AccountPage(route: route, balance: tab == .balance, store: store, reports: reports, today: today, isActive: isActive) { tx, format in
-                            openTransaction(tx, format: format, source: route.scope.source)
-                        }
+                        AccountPage(
+                            route: route,
+                            store: store,
+                            reports: reports,
+                            today: today,
+                            isActive: isActive,
+                            open: { tx, format in
+                                openTransaction(tx, format: format, source: route.scope.source)
+                            },
+                            jumpToAccount: { targetAccount, tx, currentScope, currentRange, currentCustom in
+                                jump(to: targetAccount, transaction: tx, fromScope: currentScope,
+                                     range: currentRange, custom: currentCustom)
+                            }
+                        )
                         .toolbar { ToolbarItem(placement: .primaryAction) { addButton(route.path, source: route.scope.source) } }
                     }
                 }
@@ -577,12 +591,19 @@ private struct LedgerTab: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let presentedJournal, let document = store.document {
-                            LedgerRegister(days: presentedJournal.days, today: today,
-                                           preferredCurrency: document.operatingCurrencies.first ?? "CAD",
-                                           bounded: false,
-                                           canWrite: store.canWrite) {
-                                openTransaction($0, format: document.presentation.format, source: presentedJournal.request.source)
-                            }
+                            LedgerRegister(
+                                days: presentedJournal.days,
+                                today: today,
+                                preferredCurrency: document.operatingCurrencies.first ?? "CAD",
+                                bounded: false,
+                                canWrite: store.canWrite,
+                                open: {
+                                    openTransaction($0, format: document.presentation.format, source: presentedJournal.request.source)
+                                },
+                                jumpToAccount: { targetAccount, tx in
+                                    jumpFromJournal(to: targetAccount, transaction: tx, source: presentedJournal.request.source)
+                                }
+                            )
                         } else { openingPanel }
                     }
                     .scrollTargetLayout()
@@ -741,7 +762,7 @@ private struct LedgerTab: View {
             if let root = report.sections[category] {
                 AccountTable(root: root, sign: category.displaySign, preferred: report.preferredCurrency,
                              defaults: report.defaultCollapsed, overrides: $disclosure) { account in
-                    path.append(.init(path: account, scope: scope, range: range, custom: custom))
+                    path.append(.init(path: account, scope: scope, range: range, custom: custom, balance: tab == .balance))
                 }
             }
         }
@@ -750,6 +771,71 @@ private struct LedgerTab: View {
     private func openTransaction(_ transaction: LedgerTransaction, format: LedgerFormat, source: Int) {
         guard source == store.sourceID else { return }
         sheet = .transaction(transaction, format: format, source: source)
+    }
+
+    private func isBalanceAccount(_ account: String) -> Bool {
+        switch store.document?.category(of: account) {
+        case .assets, .liabilities, .equity: true
+        case .income, .expenses: false
+        case nil: tab == .balance
+        }
+    }
+
+    private func jumpFromJournal(to account: String, transaction: LedgerTransaction, source: Int) {
+        guard source == store.sourceID else { return }
+        let allPeriod = resolvedPeriod(range: .all, custom: custom, today: today, document: store.document)
+        let basis: LedgerGainBasis = mode == .market ? gainBasis : .lots
+        let scope = ReportScope(
+            source: source,
+            period: allPeriod,
+            chartCadence: LedgerRange.all.chartCadence(for: allPeriod),
+            mode: mode,
+            basis: basis,
+            acbRoots: basis == .acb ? acbRoots : []
+        )
+        path.append(.init(
+            path: account,
+            scope: scope,
+            range: .all,
+            custom: custom,
+            balance: isBalanceAccount(account),
+            focusTransactionID: transaction.id,
+            focusDate: transaction.date
+        ))
+    }
+
+    private func jump(to account: String, transaction: LedgerTransaction, fromScope scope: ReportScope,
+                      range currentRange: LedgerRange, custom currentCustom: LedgerPeriod) {
+        guard scope.source == store.sourceID else { return }
+        let targetBalance = isBalanceAccount(account)
+        let nextRange: LedgerRange
+        var nextScope = scope
+        if targetBalance {
+            nextRange = currentRange
+            if transaction.date > nextScope.period.end {
+                let end = max(today, max(store.document?.transactions.last?.date ?? today, transaction.date))
+                nextScope.period = LedgerPeriod(start: nextScope.period.start, end: end)
+            }
+        } else {
+            let candidatePeriod = resolvedPeriod(range: currentRange, custom: currentCustom, today: today, document: store.document)
+            if candidatePeriod.includes(transaction.date) {
+                nextRange = currentRange
+            } else {
+                nextRange = .all
+                let allPeriod = resolvedPeriod(range: .all, custom: currentCustom, today: today, document: store.document)
+                nextScope.period = allPeriod
+                nextScope.chartCadence = LedgerRange.all.chartCadence(for: allPeriod)
+            }
+        }
+        path.append(.init(
+            path: account,
+            scope: nextScope,
+            range: nextRange,
+            custom: currentCustom,
+            balance: targetBalance,
+            focusTransactionID: transaction.id,
+            focusDate: transaction.date
+        ))
     }
 
     private func addButton(_ account: String?, source: Int) -> some View {
@@ -886,30 +972,36 @@ private struct LedgerFilterChip: View {
 
 private struct AccountPage: View {
     let route: AccountRoute
-    let balance: Bool
     let store: LedgerStore
     let reports: ReportBuilder
     let today: Date
     let isActive: Bool
     let open: (LedgerTransaction, LedgerFormat) -> Void
+    let jumpToAccount: (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void
     @State private var range: LedgerRange
     @State private var custom: LedgerPeriod
     @State private var pickingDates = false
     @State private var snapshot: ReportSnapshot?
     @State private var anchor: Date?
+    @State private var didApplyFocus = false
+    @State private var highlightedTransactionID: String?
 
-    init(route: AccountRoute, balance: Bool, store: LedgerStore, reports: ReportBuilder,
-         today: Date, isActive: Bool, open: @escaping (LedgerTransaction, LedgerFormat) -> Void) {
+    init(route: AccountRoute, store: LedgerStore, reports: ReportBuilder,
+         today: Date, isActive: Bool,
+         open: @escaping (LedgerTransaction, LedgerFormat) -> Void,
+         jumpToAccount: @escaping (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void) {
         self.route = route
-        self.balance = balance
         self.store = store
         self.reports = reports
         self.today = today
         self.isActive = isActive
         self.open = open
+        self.jumpToAccount = jumpToAccount
         _range = State(initialValue: route.range)
         _custom = State(initialValue: route.custom)
     }
+
+    private var balance: Bool { route.balance }
 
     private var period: LedgerPeriod {
         if balance {
@@ -927,64 +1019,97 @@ private struct AccountPage: View {
 
     var body: some View {
         let report = snapshot?.report
-        let activePeriod = snapshot?.request.scope.period ?? period
+        let activeScope = snapshot?.request.scope ?? request.scope
+        let activePeriod = activeScope.period
         let name = LedgerAccountNames.short(route.path)
         LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request, preparingLabel: "Preparing account…") {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if balance {
-                        LedgerAccountPath(path: route.path)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(LedgerStyle.muted)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if balance {
+                            LedgerAccountPath(path: route.path)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(LedgerStyle.muted)
+                                .padding(.horizontal, LedgerStyle.margin)
+                                .padding(.vertical, 6)
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 8) {
+                                    periodMenu.fixedSize()
+                                    Spacer(minLength: 4)
+                                    LedgerAccountPath(path: route.path)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(LedgerStyle.muted)
+                                        .fixedSize()
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    periodMenu
+                                    LedgerAccountPath(path: route.path)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(LedgerStyle.muted)
+                                }
+                            }
                             .padding(.horizontal, LedgerStyle.margin)
                             .padding(.vertical, 6)
-                    } else {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                periodMenu.fixedSize()
-                                Spacer(minLength: 4)
-                                LedgerAccountPath(path: route.path)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(LedgerStyle.muted)
-                                    .fixedSize()
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                periodMenu
-                                LedgerAccountPath(path: route.path)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(LedgerStyle.muted)
-                            }
                         }
-                        .padding(.horizontal, LedgerStyle.margin)
-                        .padding(.vertical, 6)
+                        LedgerRule()
+                        if let report {
+                            let sign = store.document?.category(of: route.path)?.displaySign ?? 1
+                            AccountSummary(row: report.account(at: route.path), balance: balance, sign: sign,
+                                           period: activePeriod, preferred: report.preferredCurrency,
+                                           modeLabel: route.scope.modeLabel)
+                            LedgerRegister(
+                                days: report.journal,
+                                today: today,
+                                account: route.path,
+                                preferredCurrency: report.preferredCurrency,
+                                useRowSummary: true,
+                                bounded: !balance,
+                                canWrite: store.canWrite,
+                                highlightedTransactionID: highlightedTransactionID,
+                                open: { tx in open(tx, report.format) },
+                                jumpToAccount: { targetAccount, tx in
+                                    jumpToAccount(targetAccount, tx, activeScope, range, custom)
+                                }
+                            )
+                        } else {
+                            LedgerLoadingSkeleton(layout: .account)
+                        }
                     }
-                    LedgerRule()
-                    if let report {
-                        let sign = store.document?.category(of: route.path)?.displaySign ?? 1
-                        AccountSummary(row: report.account(at: route.path), balance: balance, sign: sign,
-                                       period: activePeriod, preferred: report.preferredCurrency,
-                                       modeLabel: route.scope.modeLabel)
-                        LedgerRegister(days: report.journal, today: today, account: route.path,
-                                       preferredCurrency: report.preferredCurrency, useRowSummary: true,
-                                       bounded: !balance, canWrite: store.canWrite) { tx in
-                            open(tx, report.format)
+                    .scrollTargetLayout()
+                    .ledgerReadableColumn()
+                }
+                .scrollPosition(id: $anchor, anchor: .top)
+                .task(id: snapshot != nil && !didApplyFocus ? route.focusTransactionID : nil) {
+                    guard snapshot != nil, !didApplyFocus,
+                          let targetID = route.focusTransactionID,
+                          let targetDate = route.focusDate else { return }
+                    await Task.yield()
+                    proxy.scrollTo(targetDate, anchor: .center)
+                    await Task.yield()
+                    proxy.scrollTo(targetID, anchor: .center)
+                    highlightedTransactionID = targetID
+                    didApplyFocus = true
+                }
+                .task(id: highlightedTransactionID) {
+                    guard let current = highlightedTransactionID else { return }
+                    try? await Task.sleep(for: .seconds(1.5))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.5)) {
+                        if highlightedTransactionID == current {
+                            highlightedTransactionID = nil
                         }
-                    } else {
-                        LedgerLoadingSkeleton(layout: .account)
                     }
                 }
-                .scrollTargetLayout()
-                .ledgerReadableColumn()
             }
-            .scrollPosition(id: $anchor, anchor: .top)
         }
         .environment(\.ledgerFormat, report?.format ?? .standard)
         .ledgerNavigationTitle(name)
         .sheet(isPresented: $pickingDates) {
             DateRangeSheet(initial: custom) { value in custom = value; range = .custom }
         }
-        .onChange(of: range) { _, _ in anchor = nil }
-        .onChange(of: custom) { _, _ in anchor = nil }
+        .onChange(of: range) { _, _ in anchor = nil; highlightedTransactionID = nil }
+        .onChange(of: custom) { _, _ in anchor = nil; highlightedTransactionID = nil }
         .task(id: isActive ? request : nil) {
             let request = request
             guard isActive, route.scope.source == store.sourceID, snapshot?.request != request, let document = store.document,

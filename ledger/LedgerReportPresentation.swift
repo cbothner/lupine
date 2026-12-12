@@ -617,3 +617,19 @@ enum StatementChartCutoff {
         return count
     }
 }
+
+/// Resolves the ordered, deduplicated accounts a user can jump to from a transaction row.
+enum LedgerRegisterJumpTargets {
+    static func accounts(for transaction: LedgerTransaction, currentAccount: String?) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for posting in transaction.postings {
+            let account = posting.account
+            if account == currentAccount { continue }
+            if seen.insert(account).inserted {
+                result.append(account)
+            }
+        }
+        return result
+    }
+}

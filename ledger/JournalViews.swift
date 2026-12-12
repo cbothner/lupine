@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Journal and account activity use the same compact double-entry register.
 struct LedgerRegister: View {
@@ -10,7 +13,9 @@ struct LedgerRegister: View {
     var useRowSummary: Bool = false
     var bounded: Bool = true
     var canWrite: Bool
+    var highlightedTransactionID: String? = nil
     var open: (LedgerTransaction) -> Void
+    var jumpToAccount: ((String, LedgerTransaction) -> Void)? = nil
 
     var body: some View {
         if days.isEmpty {
@@ -24,11 +29,29 @@ struct LedgerRegister: View {
             VStack(alignment: .leading, spacing: 0) {
                 dateHeading(day.date)
                 ForEach(day.rows) { row in
-                    Button { open(row.transaction) } label: {
-                        JournalEntryView(row: row, account: account, focusedAccounts: focusedAccounts,
-                                         preferredCurrency: preferredCurrency, useRowSummary: useRowSummary)
+                    let jumpTargets = jumpToAccount == nil
+                        ? []
+                        : LedgerRegisterJumpTargets.accounts(for: row.transaction, currentAccount: account)
+                    let entry = JournalEntryView(row: row, account: account, focusedAccounts: focusedAccounts,
+                                                 preferredCurrency: preferredCurrency, useRowSummary: useRowSummary,
+                                                 highlighted: highlightedTransactionID == row.transaction.id)
+                    Group {
+                        if let jumpToAccount, !jumpTargets.isEmpty {
+                            RegisterContextMenuRow(
+                                targets: jumpTargets,
+                                entry: entry,
+                                onTap: { open(row.transaction) },
+                                onJump: { target in jumpToAccount(target, row.transaction) }
+                            )
+                            .accessibilityAddTraits(.isButton)
+                        } else {
+                            Button { open(row.transaction) } label: {
+                                entry
+                            }
+                            .buttonStyle(LedgerPress())
+                        }
                     }
-                    .buttonStyle(LedgerPress())
+                    .id(row.id)
                     .accessibilityHint(canWrite && row.transaction.source != nil ? "Opens transaction details, where you can edit it." : "Opens transaction details.")
                     .accessibilityInputLabels(["Open \(row.transaction.headline)"])
                     .accessibilityAction(named: Text("Open transaction")) { open(row.transaction) }
@@ -211,12 +234,117 @@ private struct BalanceAssertionRow: View {
     }
 }
 
+#if canImport(UIKit)
+/// Native UIKit-hosted row with UIContextMenuInteraction (previewProvider: nil) so
+/// the row lifts in place and the live UIMenu is built once per press without mid-drag refreshes.
+private struct RegisterContextMenuRow<Entry: View>: UIViewRepresentable {
+    let targets: [String]
+    let entry: Entry
+    let onTap: () -> Void
+    let onJump: (String) -> Void
+    @Environment(\.ledgerFormat) private var format
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(targets: targets, onTap: onTap, onJump: onJump)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIHostingConfiguration {
+            entry.environment(\.ledgerFormat, format)
+        }
+        .margins(.all, 0)
+        .makeContentView()
+        view.backgroundColor = UIColor(LedgerStyle.background)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        view.addGestureRecognizer(tap)
+        view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if let contentView = uiView as? (UIView & UIContentView) {
+            contentView.configuration = UIHostingConfiguration {
+                entry.environment(\.ledgerFormat, format)
+            }
+            .margins(.all, 0)
+        }
+        context.coordinator.targets = targets
+        context.coordinator.onTap = onTap
+        context.coordinator.onJump = onJump
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
+        let width = proposal.width ?? uiView.bounds.width
+        guard width > 0 else { return nil }
+        let target = CGSize(width: width, height: UIView.layoutFittingCompressedSize.height)
+        let fitted = uiView.systemLayoutSizeFitting(
+            target,
+            withHorizontalFittingPriority: .required,
+            verticalFittingPriority: .fittingSizeLevel
+        )
+        return CGSize(width: width, height: fitted.height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+        var targets: [String]
+        var onTap: () -> Void
+        var onJump: (String) -> Void
+
+        init(targets: [String], onTap: @escaping () -> Void, onJump: @escaping (String) -> Void) {
+            self.targets = targets
+            self.onTap = onTap
+            self.onJump = onJump
+        }
+
+        @objc func handleTap() {
+            onTap()
+        }
+
+        private static func parentBreadcrumb(for path: String) -> String? {
+            let parts = path.split(separator: ":")
+            guard parts.count > 1 else { return nil }
+            return parts.dropLast().map { LedgerAccountNames.short(String($0)) }.joined(separator: " › ")
+        }
+
+        func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                    configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+            let targets = self.targets
+            guard !targets.isEmpty else { return nil }
+            let onJump = self.onJump
+            let actions = targets.map { target in
+                UIAction(
+                    title: LedgerAccountNames.short(target),
+                    subtitle: Self.parentBreadcrumb(for: target),
+                    image: UIImage(systemName: "arrow.turn.down.right")
+                ) { _ in
+                    onJump(target)
+                }
+            }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(title: "View in Account", children: actions)
+            }
+        }
+
+        func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                    previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+            guard let view = interaction.view else { return nil }
+            let params = UIPreviewParameters()
+            params.backgroundColor = UIColor(LedgerStyle.background)
+            params.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: 12)
+            return UITargetedPreview(view: view, parameters: params)
+        }
+    }
+}
+#endif
+
 private struct JournalEntryView: View {
     var row: LedgerJournalRow
     var account: String?
     var focusedAccounts: Set<String>?
     var preferredCurrency: String?
     var useRowSummary: Bool
+    var highlighted: Bool = false
 
     var body: some View {
         let tx = row.transaction
@@ -309,6 +437,12 @@ private struct JournalEntryView: View {
         .padding(.horizontal, LedgerStyle.margin)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background {
+            LedgerStyle.background
+            if highlighted {
+                LedgerStyle.accent.opacity(0.12)
+            }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }

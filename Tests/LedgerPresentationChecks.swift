@@ -21,6 +21,7 @@ struct LedgerPresentationChecks {
         try chartScales()
         try multiCurrencyPresentation()
         try accountTableCollapsing()
+        try registerJumpTargets()
     }
 
     static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
@@ -595,5 +596,42 @@ struct LedgerPresentationChecks {
             RowSpec(label: "Rent", depth: 2, path: "Expenses:Housing:Rent", isLeaf: true),
             RowSpec(label: "Utilities", depth: 2, path: "Expenses:Housing:Utilities", isLeaf: true)
         ], "Expenses overview collapses single-child groups while keeping multi-child groups expandable")
+    }
+
+    private static func registerJumpTargets() throws {
+        let document = SampleLedger.load(Data("""
+            option "operating_currency" "CAD"
+            2025-01-01 open Assets:Bank:Chequing
+            2025-01-01 open Expenses:Food
+            2025-01-01 open Expenses:Tip
+
+            2025-02-01 * "Cafe"
+              Expenses:Food  12 CAD
+              Expenses:Tip  3 CAD
+              Assets:Bank:Chequing  -10 CAD
+              Assets:Bank:Chequing  -5 CAD
+
+            2025-02-02 * "Self-transfer"
+              Assets:Bank:Chequing  10 CAD
+              Assets:Bank:Chequing  -10 CAD
+            """.utf8))
+        let split = try LedgerChecks.require(document.transactions.first { $0.narration == "Cafe" }, "Split tx must exist")
+        try check(
+            LedgerRegisterJumpTargets.accounts(for: split, currentAccount: nil) == ["Expenses:Food", "Expenses:Tip", "Assets:Bank:Chequing"],
+            "Top-level journal lists all unique posting accounts in order"
+        )
+        try check(
+            LedgerRegisterJumpTargets.accounts(for: split, currentAccount: "Assets:Bank:Chequing") == ["Expenses:Food", "Expenses:Tip"],
+            "Account register omits the current account"
+        )
+        try check(
+            LedgerRegisterJumpTargets.accounts(for: split, currentAccount: "Assets:Bank") == ["Expenses:Food", "Expenses:Tip", "Assets:Bank:Chequing"],
+            "Parent account register keeps child accounts as jump targets"
+        )
+        let selfOnly = try LedgerChecks.require(document.transactions.first { $0.narration == "Self-transfer" }, "Self tx must exist")
+        try check(
+            LedgerRegisterJumpTargets.accounts(for: selfOnly, currentAccount: "Assets:Bank:Chequing").isEmpty,
+            "Transaction with only the current account has no jump targets"
+        )
     }
 }
