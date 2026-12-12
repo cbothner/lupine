@@ -27,6 +27,7 @@ struct TransactionForm: View {
     @State private var file: String
     @State private var error: String?
     @State private var saving = false
+    @State private var confirmingDelete = false
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
 
@@ -140,7 +141,13 @@ struct TransactionForm: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(LedgerStyle.peach, in: RoundedRectangle(cornerRadius: 8))
                         }
-                        destination
+                        HStack(alignment: .center, spacing: 10) {
+                            destination
+                            Spacer(minLength: 8)
+                            if editingSource != nil {
+                                deleteButton
+                            }
+                        }
                     }
                     .padding(LedgerStyle.margin)
                     .frame(maxWidth: 620)
@@ -206,6 +213,12 @@ struct TransactionForm: View {
         }
         .tint(LedgerStyle.accent)
         .interactiveDismissDisabled(saving)
+        .alert("Delete Transaction?", isPresented: $confirmingDelete) {
+            Button("Delete", role: .destructive, action: deleteTransaction)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes the transaction from \(editingSource?.path ?? file).")
+        }
     }
 
     private var headerSection: some View {
@@ -945,6 +958,42 @@ struct TransactionForm: View {
         .font(.system(.caption2, design: .monospaced))
         .foregroundStyle(LedgerStyle.faint)
         .padding(.leading, 2)
+    }
+
+    private var deleteButton: some View {
+        Button(role: .destructive) {
+            focus = nil
+            confirmingDelete = true
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "trash")
+                    .font(.caption2.weight(.medium))
+                Text("Delete")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(LedgerStyle.clay)
+            .padding(.trailing, 2)
+            .contentShape(Rectangle().inset(by: -8))
+        }
+        .buttonStyle(LedgerPress())
+        .disabled(saving)
+        .accessibilityLabel("Delete transaction")
+    }
+
+    private func deleteTransaction() {
+        guard let source = editingSource else { return }
+        focus = nil
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                try await save(.delete(source: source))
+                if let onSaved { onSaved() } else { dismiss() }
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 
     private func submit() {

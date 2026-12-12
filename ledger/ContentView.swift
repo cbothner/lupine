@@ -33,6 +33,10 @@ struct ContentView: View {
     @State private var tab: Tab
     @State private var today = LedgerDates.calendar.startOfDay(for: .now)
     @State private var pickingFolder = false
+    @State private var pickingImportFile = false
+    @State private var showingImportDirSheet = false
+    @State private var pendingImport: PendingImportFile?
+    @State private var activeImportStagingDir: URL?
     @State private var acbSelection: (source: Int, roots: Set<String>?)?
     @State private var statementRange = LedgerRange.year
     @State private var statementCustom = LedgerPeriod(start: nil, end: LedgerDates.calendar.startOfDay(for: .now))
@@ -78,6 +82,8 @@ struct ContentView: View {
                     budgetMonth: $budgetMonth,
                     budgetCurrency: $budgetCurrency,
                     openFolder: { pickingFolder = true },
+                    openImportFile: { pickingImportFile = true },
+                    openImportDir: { showingImportDirSheet = true },
                     saveACBRoots: saveACBRoots
                 )
                     .tabItem { Label(item.rawValue, systemImage: item.icon) }
@@ -105,12 +111,54 @@ struct ContentView: View {
             case .failure(let error): store.errorMessage = error.localizedDescription
             }
         }
+        .background {
+            Color.clear
+                .fileImporter(
+                    isPresented: $pickingImportFile,
+                    allowedContentTypes: [.pdf, .commaSeparatedText, .tabSeparatedText, .plainText, .data]
+                ) { result in
+                    switch result {
+                    case .success(let url): handleIncomingFileURL(url)
+                    case .failure(let error): store.errorMessage = error.localizedDescription
+                    }
+                }
+        }
+        .sheet(item: $pendingImport, onDismiss: {
+            if let dir = activeImportStagingDir, pendingImport == nil {
+                try? FileManager.default.removeItem(at: dir)
+                activeImportStagingDir = nil
+            }
+        }) { item in
+            ImportReviewView(
+                file: item,
+                store: store,
+                openFolder: { pickingFolder = true },
+                onClose: {
+                    let closing = pendingImport
+                    pendingImport = nil
+                    closing?.cleanup()
+                    activeImportStagingDir = nil
+                }
+            )
+            .environment(\.ledgerFormat, store.document?.presentation.format ?? .standard)
+        }
+        .sheet(isPresented: $showingImportDirSheet) {
+            if let folder = store.folder, let dirs = store.document?.importSettings.importDirs, !dirs.isEmpty {
+                ImportDirPickerSheet(folder: folder, importDirs: dirs) { picked in
+                    presentImport(picked)
+                }
+            }
+        }
+        .onOpenURL { url in
+            handleIncomingURL(url)
+        }
         .alert("Ledger", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
             Button("OK", role: .cancel) { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "") }
         .task {
             if previewSample { await store.exploreSample() }
             else { await store.restore() }
+            consumeSharedInboxIfNeeded()
         }
         .onChange(of: store.revision) { _, _ in
             if store.document != nil, acbSelection?.source != store.sourceID {
@@ -127,12 +175,58 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 today = LedgerDates.calendar.startOfDay(for: .now)
+                consumeSharedInboxIfNeeded()
                 Task {
                     await store.refresh()
                     schedulePriceUpdateIfNeeded()
                 }
             }
         }
+    }
+
+    private func handleIncomingURL(_ url: URL) {
+        if let inboxID = LedgerImportInbox.inboxID(from: url) {
+            if let item = LedgerImportInbox.consumePendingInboxItem(id: inboxID) {
+                presentImport(item)
+            } else {
+                consumeSharedInboxIfNeeded()
+            }
+            return
+        }
+        if url.isFileURL {
+            handleIncomingFileURL(url)
+        }
+    }
+
+    private func handleIncomingFileURL(_ url: URL) {
+        Task {
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) {
+                    try LedgerImportInbox.stageExternalFile(at: url)
+                }.value
+                presentImport(staged)
+            } catch {
+                store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func consumeSharedInboxIfNeeded() {
+        guard pendingImport == nil else { return }
+        if let item = LedgerImportInbox.consumePendingInboxItem() {
+            presentImport(item)
+        }
+    }
+
+    private func presentImport(_ item: PendingImportFile) {
+        if let previous = pendingImport {
+            previous.cleanup()
+        }
+        if let dir = activeImportStagingDir, dir != item.stagingDirectory {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        activeImportStagingDir = item.stagingDirectory
+        pendingImport = item
     }
 
     private func schedulePriceUpdateIfNeeded() {
@@ -315,6 +409,8 @@ private struct LedgerTab: View {
     @Binding var budgetMonth: LedgerYearMonth?
     @Binding var budgetCurrency: String?
     let openFolder: () -> Void
+    let openImportFile: () -> Void
+    let openImportDir: () -> Void
     let saveACBRoots: (Set<String>) -> Void
 
     private enum Sheet: Identifiable {
@@ -586,6 +682,13 @@ private struct LedgerTab: View {
         Menu {
             Button(action: openFolder) { Label("Open Folder…", systemImage: "folder") }
             if store.folder != nil {
+                Divider()
+                Button(action: openImportFile) { Label("Import Statement…", systemImage: "square.and.arrow.down") }
+                if let dirs = store.document?.importSettings.importDirs, !dirs.isEmpty {
+                    let label = dirs.count == 1 ? "Import from \(dirs[0])…" : "Import from Folder…"
+                    Button(action: openImportDir) { Label(label, systemImage: "doc.text.magnifyingglass") }
+                }
+                Divider()
                 Button { Task { await store.refresh() } } label: { Label("Reload", systemImage: "arrow.clockwise") }
                 Button { store.disconnect() } label: { Label("Close Ledger", systemImage: "xmark") }
             }

@@ -25,9 +25,27 @@ enum LedgerFiles {
 
     enum Change: Sendable {
         case append(path: String, text: String)
+        case appendEntries(path: String, entries: [String])
         case replace(source: LedgerSource, text: String)
+        case delete(source: LedgerSource)
         case editBudget(LedgerBudgetEdit, expectedHash: Data? = nil)
         case appendPrices(path: String, lines: [String])
+    }
+
+    struct StagedImportWorkspace: Sendable {
+        let rootURL: URL
+        let configURL: URL
+
+        func cleanup() {
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+    }
+
+    struct ImportDirItem: Identifiable, Hashable, Sendable {
+        let relativePath: String
+        let name: String
+        let directory: String
+        var id: String { relativePath }
     }
 
     static func load(folder: URL) throws -> LedgerDocument {
@@ -82,13 +100,19 @@ enum LedgerFiles {
             if case .appendPrices(let path, let lines) = change {
                 return try savePrices(path: path, lines: lines, in: folder, document: document, requireComplete: requireComplete)
             }
+            if case .appendEntries(let path, let entries) = change {
+                return try saveAppendedEntries(path: path, entries: entries, in: folder, document: document, requireComplete: requireComplete)
+            }
+            if case .delete(let source) = change {
+                return try deleteTransaction(source: source, in: folder, document: document, requireComplete: requireComplete)
+            }
             let path: String
             let text: String
             let original: LedgerSource?
             switch change {
             case .append(let file, let entry): (path, text, original) = (file, entry, nil)
             case .replace(let source, let entry): (path, text, original) = (source.path, entry, source)
-            case .editBudget, .appendPrices: preconditionFailure("Handled above")
+            case .delete, .editBudget, .appendPrices, .appendEntries: preconditionFailure("Handled above")
             }
             guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
             let target = folder.appendingPathComponent(path, isDirectory: false)
@@ -136,6 +160,92 @@ enum LedgerFiles {
             try writeVerified(output, matching: snapshot, to: target, inside: folder)
             return loaded
         }
+    }
+
+    static func removingSourceRange(_ source: LedgerSource, from snapshot: Data) throws -> Data {
+        guard source.bytes.upperBound <= snapshot.count, snapshot.subdata(in: source.bytes) == source.original else {
+            throw LedgerFileError("The transaction changed on disk. Reload the ledger and open it again.")
+        }
+        var lo = source.bytes.lowerBound
+        var hi = source.bytes.upperBound
+        // Remove one adjacent blank separator line so deleting a transaction doesn't leave double blank lines.
+        if hi + 1 < snapshot.count, snapshot[hi] == 13, snapshot[hi + 1] == 10 {
+            hi += 2
+        } else if hi < snapshot.count, snapshot[hi] == 10 {
+            hi += 1
+        } else if lo >= 3, snapshot[lo - 2] == 13, snapshot[lo - 1] == 10, snapshot[lo - 3] == 10 {
+            lo -= 2
+        } else if lo >= 2, snapshot[lo - 1] == 10, snapshot[lo - 2] == 10 {
+            lo -= 1
+        }
+        var modified = snapshot
+        modified.removeSubrange(lo..<hi)
+        return modified
+    }
+
+    private static func deleteTransaction(source: LedgerSource, in folder: URL,
+                                          document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+        let path = source.path
+        guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
+        let target = folder.appendingPathComponent(path, isDirectory: false)
+        guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
+        let snapshot = try read(target)
+        let output = try removingSourceRange(source, from: snapshot)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        try rejectNewNotices(before: document, after: loaded.document)
+        try writeVerified(output, matching: snapshot, to: target, inside: folder)
+        return loaded
+    }
+
+    private static func saveAppendedEntries(path: String, entries: [String], in folder: URL,
+                                            document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+        guard !entries.isEmpty else {
+            return try loadDocument(in: folder, requireComplete: requireComplete)
+        }
+        guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
+        let target = folder.appendingPathComponent(path, isDirectory: false)
+        guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
+
+        var normalizedEntries: [String] = []
+        var expectedTransactionCount = 0
+        for raw in entries {
+            let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
+            guard !normalized.isEmpty, !normalized.contains("\0") else {
+                throw LedgerFileError("One of the imported entries is empty or invalid.")
+            }
+            let entryData = Data(normalized.utf8)
+            let parsed = Beancount.parse(entryData, path: path)
+            let hasValidTx = parsed.document.transactions.count == 1
+                && parsed.document.transactions.first.map({ $0.postings.count >= 2 && $0.source?.bytes == 0..<entryData.count }) == true
+            let hasValidDirective = !parsed.checks.isEmpty || !parsed.document.notes.isEmpty || !parsed.document.prices.isEmpty
+            guard parsed.document.notices.isEmpty, hasValidTx || hasValidDirective else {
+                let reason = parsed.document.notices.first?.message ?? "Invalid Beancount directive."
+                throw LedgerFileError("Imported entry could not be parsed: \(reason)")
+            }
+            if hasValidTx { expectedTransactionCount += 1 }
+            normalizedEntries.append(normalized)
+        }
+
+        let snapshot = try read(target)
+        let newline = snapshot.range(of: Data([13, 10])) != nil ? "\r\n" : "\n"
+        let separator = snapshot.isEmpty ? "" : snapshot.last == 10 ? newline : newline + newline
+        let startLine = snapshot.reduce(1) { $0 + ($1 == 10 ? 1 : 0) } + separator.filter(\.isNewline).count
+        let joined = normalizedEntries.joined(separator: "\n\n").replacingOccurrences(of: "\n", with: newline)
+        var output = snapshot
+        output.append(contentsOf: (separator + joined + newline).utf8)
+
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let candidate = loaded.document
+        if let issue = candidate.notices.first(where: { $0.path == path && $0.line >= startLine }) {
+            throw LedgerFileError(issue.message.replacingOccurrences(of: "; transaction omitted", with: ""))
+        }
+        let bookedNewTxns = candidate.transactions.filter { $0.source?.path == path && ($0.source?.line ?? 0) >= startLine }.count
+        guard bookedNewTxns == expectedTransactionCount else {
+            throw LedgerFileError("One or more imported transactions could not be booked.")
+        }
+        try rejectNewNotices(before: document, after: candidate)
+        try writeVerified(output, matching: snapshot, to: target, inside: folder)
+        return loaded
     }
 
     private static func savePrices(path: String, lines: [String], in folder: URL,
@@ -272,7 +382,14 @@ enum LedgerFiles {
                 let parsed = Beancount.parse(bytes, path: path)
                 document.files.append(path)
                 document.transactions += parsed.document.transactions
+                document.notes += parsed.document.notes
                 document.prices += parsed.document.prices
+                if let cfg = parsed.document.importSettings.importConfig {
+                    document.importSettings.importConfig = cfg
+                }
+                for dir in parsed.document.importSettings.importDirs where !document.importSettings.importDirs.contains(dir) {
+                    document.importSettings.importDirs.append(dir)
+                }
                 for file in parsed.document.priceFiles where !document.priceFiles.contains(file) {
                     document.priceFiles.append(file)
                 }
@@ -384,6 +501,186 @@ enum LedgerFiles {
         }
         guard !components.isEmpty else { return [] }
         return try walk(folder, at: 0).sorted { $0.path < $1.path }
+    }
+
+    static func stageImportWorkspace(folder: URL, configRelativePath: String) throws -> StagedImportWorkspace {
+        try withAccess(to: folder) {
+            let base = folder.standardizedFileURL
+            let trimmedConfig = configRelativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedConfig.isEmpty else {
+                throw LedgerFileError("No Fava import_config option is configured in your ledger.")
+            }
+            let configSource = base.appendingPathComponent(trimmedConfig, isDirectory: false).standardizedFileURL
+            guard inside(configSource, folder: base) else {
+                throw LedgerFileError("The import_config path (\(trimmedConfig)) must stay inside the selected ledger folder.")
+            }
+
+            let tempRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ledger-import-stage-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+            do {
+                let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+                let configRel = String(configSource.path.dropFirst(prefix.count))
+                let stagedConfig = tempRoot.appendingPathComponent(configRel, isDirectory: false)
+                let configDir = configSource.deletingLastPathComponent()
+
+                let skippedDirs: Set<String> = ["__pycache__", ".git", ".venv", "venv", ".pytest_cache", "tests", "node_modules", ".mypy_cache", ".ruff_cache"]
+                let allowedExtensions: Set<String> = ["py", "json", "csv", "tsv", "txt", "toml", "yaml", "yml", "ini", "cfg", "beancount"]
+
+                func copyCoordinated(from sourceURL: URL) throws {
+                    let standardized = sourceURL.standardizedFileURL
+                    guard inside(standardized, folder: base), standardized.path.hasPrefix(prefix) else { return }
+                    let rel = String(standardized.path.dropFirst(prefix.count))
+                    let destination = tempRoot.appendingPathComponent(rel, isDirectory: false)
+                    try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let bytes = try read(standardized)
+                    try bytes.write(to: destination, options: .atomic)
+                }
+
+                func walkDirectory(_ dir: URL, depth: Int) throws {
+                    guard depth <= 6, inside(dir, folder: base) else { return }
+                    let entries = try coordinatedDirectoryContents(at: dir)
+                    var visitedNames: Set<String> = []
+                    for rawEntry in entries {
+                        let rawName = rawEntry.lastPathComponent
+                        if let materialized = demangleICloudPlaceholder(rawName) {
+                            guard visitedNames.insert(materialized).inserted else { continue }
+                            let ext = (materialized as NSString).pathExtension.lowercased()
+                            if allowedExtensions.contains(ext) {
+                                try copyCoordinated(from: dir.appendingPathComponent(materialized, isDirectory: false))
+                            }
+                            continue
+                        }
+                        if rawName.hasPrefix(".") { continue }
+                        guard visitedNames.insert(rawName).inserted else { continue }
+                        let values = try? rawEntry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        if values?.isSymbolicLink == true { continue }
+                        if values?.isDirectory == true {
+                            if skippedDirs.contains(rawName) { continue }
+                            try walkDirectory(rawEntry, depth: depth + 1)
+                        } else {
+                            let ext = rawEntry.pathExtension.lowercased()
+                            if allowedExtensions.contains(ext) {
+                                try copyCoordinated(from: rawEntry)
+                            }
+                        }
+                    }
+                }
+
+                // Always materialize the configured entry script itself first (handles evicted iCloud placeholder).
+                try copyCoordinated(from: configSource)
+
+                if configDir.standardizedFileURL.resolvingSymlinksInPath().path != base.resolvingSymlinksInPath().path {
+                    try walkDirectory(configDir, depth: 0)
+                } else {
+                    // Config sits at ledger root: stage sibling .py/.json files and an optional `importers/` tree.
+                    let topEntries = try coordinatedDirectoryContents(at: base)
+                    for item in topEntries {
+                        let name = demangleICloudPlaceholder(item.lastPathComponent) ?? item.lastPathComponent
+                        if name.hasPrefix(".") || skippedDirs.contains(name) { continue }
+                        let target = base.appendingPathComponent(name)
+                        let isDir = (try? target.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+                        if isDir && (name == "importers" || name == "import") {
+                            try walkDirectory(target, depth: 0)
+                        } else if !isDir, ["py", "json"].contains((name as NSString).pathExtension.lowercased()) {
+                            try copyCoordinated(from: target)
+                        }
+                    }
+                }
+
+                guard FileManager.default.fileExists(atPath: stagedConfig.path) else {
+                    throw LedgerFileError("Could not find \(trimmedConfig) in the ledger folder.")
+                }
+                return StagedImportWorkspace(rootURL: tempRoot, configURL: stagedConfig)
+            } catch {
+                try? FileManager.default.removeItem(at: tempRoot)
+                throw error
+            }
+        }
+    }
+
+    static func listImportDirFiles(folder: URL, importDirs: [String]) throws -> [ImportDirItem] {
+        withAccess(to: folder) {
+            let base = folder.standardizedFileURL
+            let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+            var items: [ImportDirItem] = []
+            var seen: Set<String> = []
+
+            for dirSpec in importDirs {
+                let dirURL = base.appendingPathComponent(dirSpec, isDirectory: true).standardizedFileURL
+                guard inside(dirURL, folder: base) else { continue }
+                guard let entries = try? coordinatedDirectoryContents(at: dirURL) else { continue }
+                for entry in entries {
+                    let rawName = entry.lastPathComponent
+                    let displayName: String
+                    let isPlaceholder: Bool
+                    if let real = demangleICloudPlaceholder(rawName) {
+                        displayName = real
+                        isPlaceholder = true
+                    } else if rawName.hasPrefix(".") {
+                        continue
+                    } else {
+                        displayName = rawName
+                        isPlaceholder = false
+                    }
+                    if !isPlaceholder {
+                        let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+                        if isDir { continue }
+                    }
+                    let target = dirURL.appendingPathComponent(displayName, isDirectory: false).standardizedFileURL
+                    guard target.path.hasPrefix(prefix) else { continue }
+                    let rel = String(target.path.dropFirst(prefix.count))
+                    if seen.insert(rel).inserted {
+                        items.append(ImportDirItem(relativePath: rel, name: displayName, directory: dirSpec))
+                    }
+                }
+            }
+            return items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    static func copyCoordinatedImportFile(relativePath: String, in folder: URL) throws -> URL {
+        try withAccess(to: folder) {
+            let base = folder.standardizedFileURL
+            let source = base.appendingPathComponent(relativePath, isDirectory: false).standardizedFileURL
+            guard inside(source, folder: base) else {
+                throw LedgerFileError("The selected import file is outside the ledger folder.")
+            }
+            let bytes = try read(source)
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ledger-import-file-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let destination = stagingDir.appendingPathComponent(source.lastPathComponent, isDirectory: false)
+            try bytes.write(to: destination, options: .atomic)
+            return destination
+        }
+    }
+
+    private static func demangleICloudPlaceholder(_ name: String) -> String? {
+        guard name.hasPrefix("."), name.hasSuffix(".icloud"), name.count > 8 else { return nil }
+        let start = name.index(after: name.startIndex)
+        let end = name.index(name.endIndex, offsetBy: -7)
+        let inner = String(name[start..<end])
+        return inner.isEmpty ? nil : inner
+    }
+
+    private static func coordinatedDirectoryContents(at dir: URL) throws -> [URL] {
+        var coordinationError: NSError?
+        var result: Result<[URL], Error>?
+        NSFileCoordinator().coordinate(readingItemAt: dir, options: [], error: &coordinationError) { coordinated in
+            result = Result {
+                try FileManager.default.contentsOfDirectory(
+                    at: coordinated,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: []
+                )
+            }
+        }
+        if let coordinationError { throw LedgerAccessError(coordinationError) }
+        guard let result else { throw LedgerAccessError(LedgerFileError("The directory is unavailable.")) }
+        do { return try result.get() }
+        catch { throw LedgerAccessError(error) }
     }
 
     private static func inside(_ file: URL, folder: URL) -> Bool {

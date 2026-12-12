@@ -13,7 +13,8 @@ struct LedgerChecks {
             Suite(name: "core", run: runCore),
             Suite(name: "store", run: LedgerStoreChecks.run),
             Suite(name: "budget", run: LedgerBudgetChecks.run),
-            Suite(name: "presentation", run: LedgerPresentationChecks.run)
+            Suite(name: "presentation", run: LedgerPresentationChecks.run),
+            Suite(name: "import", run: LedgerImportChecks.run)
         ]
 
         var selectedNames: [String] = []

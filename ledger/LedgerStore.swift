@@ -265,6 +265,28 @@ final class LedgerStore {
             bytes.append(contentsOf: (prefix + lines.joined(separator: "\n") + "\n").utf8)
             return (bytes, SampleLedger.load(bytes))
         }
+        if case .appendEntries(_, let entries) = change {
+            guard !entries.isEmpty else { return (bytes, document) }
+            var bytes = bytes
+            let startLine = bytes.reduce(2) { $0 + ($1 == 10 ? 1 : 0) }
+            let joined = entries.map { $0.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines) }
+                .joined(separator: "\n\n")
+            let prefix = bytes.isEmpty ? "" : (bytes.last == 10 ? "\n" : "\n\n")
+            bytes.append(contentsOf: (prefix + joined + "\n").utf8)
+            let updated = SampleLedger.load(bytes)
+            if let issue = updated.notices.first(where: { $0.line >= startLine }) {
+                throw LedgerFileError(issue.message)
+            }
+            return (bytes, updated)
+        }
+        if case .delete(let source) = change {
+            let updatedBytes = try LedgerFiles.removingSourceRange(source, from: bytes)
+            let updated = SampleLedger.load(updatedBytes)
+            if updated.notices.count > document.notices.count, let issue = updated.notices.last {
+                throw LedgerFileError(issue.message)
+            }
+            return (updatedBytes, updated)
+        }
         var bytes = bytes
         let entry: String
         let changedLine: Int
@@ -280,7 +302,7 @@ final class LedgerStore {
             entry = text.trimmingCharacters(in: .newlines)
             changedLine = source.line
             bytes.replaceSubrange(source.bytes, with: (entry + (source.original.last == 10 ? "\n" : "")).utf8)
-        case .editBudget, .appendPrices:
+        case .delete, .editBudget, .appendPrices, .appendEntries:
             preconditionFailure("Handled above")
         }
         let isolated = Beancount.parse(Data(entry.utf8), path: document.root)

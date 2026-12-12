@@ -104,10 +104,24 @@ enum Beancount {
                     continue
                 }
                 var postings: [LedgerPosting] = []
+                var txMeta: [String: String] = [:]
                 var valid = true
                 for pos in lineNumber ..< end {
                     let text = clean(lines[pos].text)
-                    if text.isEmpty || isMetadata(text) { continue }
+                    if text.isEmpty { continue }
+                    if isMetadata(text) {
+                        if let colon = text.firstIndex(of: ":") {
+                            let key = String(text[..<colon])
+                            let rawVal = trim(String(text[text.index(after: colon)...]))
+                            let val = takeString(rawVal)?.value ?? rawVal
+                            if postings.isEmpty {
+                                txMeta[key] = val
+                            } else {
+                                postings[postings.count - 1].meta[key] = val
+                            }
+                        }
+                        continue
+                    }
                     if let posting = parsePosting(text) {
                         postings.append(posting)
                         if result.document.accounts[posting.account] == nil {
@@ -122,7 +136,7 @@ enum Beancount {
                     result.document.datedEntries.insert(date)
                     result.document.transactions.append(.init(id: "\(path):\(lineNumber)", date: date,
                         flag: flag == "txn" ? "*" : flag, payee: header.payee, narration: header.narration,
-                        tags: header.tags, postings: postings, source: source))
+                        tags: header.tags, postings: postings, meta: txMeta, source: source))
                 }
                 continue
             }
@@ -198,7 +212,12 @@ enum Beancount {
                         if !sources.isEmpty { result.document.commodityPrices[name] = sources }
                     }
                 }
-            case "event", "note", "document", "query":
+            case "note":
+                result.document.datedEntries.insert(date)
+                if validAccount(name), let comment = takeString(rest) {
+                    result.document.notes.append(.init(date: date, account: name, comment: comment.value, path: path, line: lineNumber))
+                }
+            case "event", "document", "query":
                 result.document.datedEntries.insert(date)
             default: warn(&result, path, lineNumber, "Unsupported directive: \(flag).")
             }
@@ -414,6 +433,15 @@ enum Beancount {
             case "collapse-pattern": document.presentation.collapsePatterns.append(value.value)
             case "show-closed-accounts": document.presentation.showClosed = bool(value.value) ?? false
             case "locale": document.presentation.format.localeIdentifier = value.value
+            case "import-config":
+                let trimmed = value.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { document.importSettings.importConfig = trimmed }
+            case "import-dirs":
+                for dir in value.value.split(separator: ":").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !dir.isEmpty {
+                    if !document.importSettings.importDirs.contains(dir) {
+                        document.importSettings.importDirs.append(dir)
+                    }
+                }
             default: break
             }
         case "fava-extension":

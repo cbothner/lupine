@@ -157,6 +157,7 @@ struct LedgerPosting: Sendable {
     var positions: [LedgerPosition] = []
     var annotation: String = ""
     var reducesLot = false
+    var meta: [String: String] = [:]
 
     var unitPrice: LedgerAmount? {
         guard var price else { return nil }
@@ -195,6 +196,7 @@ struct LedgerTransaction: Identifiable, Sendable {
     var narration: String
     var tags: [String]
     var postings: [LedgerPosting]
+    var meta: [String: String] = [:]
     var source: LedgerSource?
 
     var title: String { !payee.isEmpty ? payee : (!narration.isEmpty ? narration : "Transaction") }
@@ -453,11 +455,27 @@ struct LedgerBalanceAssertion: Identifiable, Hashable, Sendable {
     var id: String { "\(path):\(line)" }
 }
 
+struct LedgerNote: Identifiable, Hashable, Sendable {
+    var date: Date
+    var account: String
+    var comment: String
+    var path: String
+    var line: Int
+
+    var id: String { "\(path):\(line)" }
+}
+
+struct LedgerImportSettings: Equatable, Sendable {
+    var importConfig: String? = nil
+    var importDirs: [String] = []
+}
+
 struct LedgerDocument: Sendable {
     var root = "ledger.beancount"
     var files: [String] = []
     var transactions: [LedgerTransaction] = []
     var balanceAssertions: [LedgerBalanceAssertion] = []
+    var notes: [LedgerNote] = []
     var prices: [LedgerPrice] = []
     var priceFiles: [String] = []
     var commodityPrices: [String: [LedgerPriceSource]] = [:]
@@ -470,6 +488,7 @@ struct LedgerDocument: Sendable {
     var presentation = LedgerPresentation()
     var acb = LedgerACBSettings()
     var budget = LedgerBudgetSettings()
+    var importSettings = LedgerImportSettings()
 
     func root(for category: LedgerCategory) -> String { roots[category] ?? category.rawValue }
 

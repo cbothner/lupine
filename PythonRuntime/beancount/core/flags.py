@@ -1,0 +1,11 @@
+"""Transaction and posting flag constants matching beancount.core.flags."""
+
+FLAG_OKAY = "*"
+FLAG_WARNING = "!"
+FLAG_PADDING = "P"
+FLAG_SUMMARIZE = "S"
+FLAG_TRANSFER = "T"
+FLAG_CONVERSIONS = "C"
+FLAG_UNREALIZED = "U"
+FLAG_RETURNS = "R"
+FLAG_MERGING = "M"
