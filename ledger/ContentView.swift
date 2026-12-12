@@ -735,6 +735,7 @@ private struct LedgerTab: View {
 
     @ViewBuilder private func statement(_ report: LedgerReport, scope: ReportScope) -> some View {
         StatementSummary(report: report, balance: tab == .balance, period: scope.period, mode: scope.mode,
+                         today: today,
                          selectedCurrency: $chartCurrency, selectedBalanceCurrencies: $balanceCurrencies)
         ForEach(tab.categories, id: \.self) { category in
             if let root = report.sections[category] {

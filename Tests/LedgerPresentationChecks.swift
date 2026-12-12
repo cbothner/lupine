@@ -325,6 +325,39 @@ struct LedgerPresentationChecks {
         let quarterTicks = StatementChartXAxis.make(dates: days90, cadence: .daily)
         try check(quarterTicks.map(\.label) == ["Sep", "15", "Oct", "15", "Nov", "15"],
                   "Three-month daily chart labels month boundaries and mid-month ticks")
+
+        // Balance chart cutoff: incomplete periods stop on today rather than flatlining to period end.
+        let decDays = LedgerChartCadence.daily.bucketEnds(from: LedgerDates.parse("2026-12-01")!,
+                                                          through: LedgerDates.parse("2026-12-31")!)
+        try check(StatementChartCutoff.plottedCount(dates: decDays, cadence: .daily,
+                                                    periodStart: LedgerDates.parse("2026-12-01"),
+                                                    today: LedgerDates.parse("2026-12-12")!) == 12,
+                  "Incomplete daily month stops on today")
+        try check(StatementChartCutoff.plottedCount(dates: decDays, cadence: .daily,
+                                                    periodStart: LedgerDates.parse("2026-12-01"),
+                                                    today: LedgerDates.parse("2026-12-01")!) == 1,
+                  "First day of month plots only day 1")
+        try check(StatementChartCutoff.plottedCount(dates: decDays, cadence: .daily,
+                                                    periodStart: LedgerDates.parse("2026-12-01"),
+                                                    today: LedgerDates.parse("2026-12-31")!) == 31,
+                  "Complete daily month plots every day")
+        try check(StatementChartCutoff.plottedCount(dates: decDays, cadence: .daily,
+                                                    periodStart: LedgerDates.parse("2026-12-01"),
+                                                    today: LedgerDates.parse("2026-11-30")!) == 0,
+                  "Future-only daily period plots no balance points")
+
+        let yearMonths = LedgerChartCadence.monthly.bucketEnds(from: LedgerDates.parse("2026-01-01")!,
+                                                               through: LedgerDates.parse("2026-12-31")!)
+        try check(StatementChartCutoff.plottedCount(dates: yearMonths, cadence: .monthly,
+                                                    periodStart: LedgerDates.parse("2026-01-01"),
+                                                    today: LedgerDates.parse("2026-06-15")!) == 6,
+                  "Incomplete monthly year stops at the current month")
+        let futureMidMonth = LedgerChartCadence.monthly.bucketEnds(from: LedgerDates.parse("2026-06-20")!,
+                                                                   through: LedgerDates.parse("2026-12-31")!)
+        try check(StatementChartCutoff.plottedCount(dates: futureMidMonth, cadence: .monthly,
+                                                    periodStart: LedgerDates.parse("2026-06-20"),
+                                                    today: LedgerDates.parse("2026-06-15")!) == 0,
+                  "Future monthly period starting later in the current month plots no points")
     }
 
     private static func multiCurrencyPresentation() throws {

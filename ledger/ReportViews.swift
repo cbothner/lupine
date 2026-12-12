@@ -6,6 +6,7 @@ struct StatementSummary: View {
     var balance: Bool
     var period: LedgerPeriod
     var mode: LedgerValueMode
+    var today: Date
     @Binding var selectedCurrency: String?
     @Binding var selectedBalanceCurrencies: Set<String>?
     @State private var scrubbedIndex: Int?
@@ -24,7 +25,15 @@ struct StatementSummary: View {
         )
         let balanceCodes = resolvedBalanceCodes.isEmpty ? [report.preferredCurrency] : resolvedBalanceCodes
         let plottedCurrencies = balance ? balanceCodes : [incomeCurrency]
-        let activeIndex = scrubbedIndex.flatMap { report.points.indices.contains($0) ? $0 : nil }
+        let plottedCount = balance
+            ? StatementChartCutoff.plottedCount(
+                dates: report.points.map(\.date),
+                cadence: report.chartCadence,
+                periodStart: period.start,
+                today: today
+            )
+            : report.points.count
+        let activeIndex = scrubbedIndex.flatMap { (0..<plottedCount).contains($0) ? $0 : nil }
 
         VStack(alignment: .leading, spacing: 7) {
             if balance {
@@ -32,7 +41,7 @@ struct StatementSummary: View {
             } else {
                 incomeHeader(currency: incomeCurrency, codes: codes, activeIndex: activeIndex)
             }
-            StatementPlot(points: report.points, cadence: report.chartCadence, balance: balance,
+            StatementPlot(points: report.points, plottedCount: plottedCount, cadence: report.chartCadence, balance: balance,
                           currencies: plottedCurrencies, selectedIndex: $scrubbedIndex)
             if balance, let comparison = report.comparison {
                 comparisonBar(comparison, currencies: balanceCodes)
@@ -47,7 +56,7 @@ struct StatementSummary: View {
     }
 
     private func scrubDateLabel(for point: LedgerChartPoint) -> String {
-        if balance { return "As of \(point.date.ledgerDayLabel)" }
+        if balance { return "As of \(min(point.date, today).ledgerDayLabel)" }
         if report.chartCadence == .daily { return point.date.ledgerDayLabel }
         return point.date.formatted(.dateTime.month(.wide).year())
     }
@@ -634,6 +643,7 @@ private struct StatementPlot: View {
     }
 
     var points: [LedgerChartPoint]
+    var plottedCount: Int
     var cadence: LedgerChartCadence
     var balance: Bool
     var currencies: [String]
@@ -645,10 +655,11 @@ private struct StatementPlot: View {
 
     private var primaryCurrency: String { currencies.first ?? "CAD" }
     private var isMultiLine: Bool { balance && currencies.count > 1 }
+    private var visibleCount: Int { min(max(0, plottedCount), points.count) }
 
     private var samples: [Sample] {
         let code = primaryCurrency
-        return points.enumerated().map { i, point in
+        return points.prefix(visibleCount).enumerated().map { i, point in
             // Plot the contribution to net income: income increases it, expenses decrease it.
             Sample(id: i, date: point.date,
                    income: NSDecimalNumber(decimal: -(point.income.values[code] ?? 0)).doubleValue,
@@ -658,8 +669,9 @@ private struct StatementPlot: View {
     }
 
     private var balanceSeries: [BalanceSeries] {
-        currencies.enumerated().map { index, code in
-            let pts = points.enumerated().map { i, point in
+        let plotted = points.prefix(visibleCount)
+        return currencies.enumerated().map { index, code in
+            let pts = plotted.enumerated().map { i, point in
                 SeriesPoint(
                     id: i,
                     date: point.date,
@@ -686,13 +698,15 @@ private struct StatementPlot: View {
         let bounds = scale.domain
         let ticks = scale.ticks
         let last = max(0, pointCount - 1)
+        let visibleCount = self.visibleCount
+        let lastPlotted = visibleCount - 1
         let xTicks = StatementChartXAxis.make(dates: points.map(\.date), cadence: cadence, sparse: typeSize.isAccessibilitySize)
         let unit = cadence == .daily ? "Day" : "Month"
         let halfWidth = min(0.40, 0.06 * Double(max(1, pointCount)))
         let xDomain: ClosedRange<Double> = balance
             ? (last == 0 ? -0.5...0.5 : -0.08...(Double(last) + 0.12))
             : -0.45...(Double(last) + 0.45)
-        let active = selectedIndex.flatMap { (0..<pointCount).contains($0) ? $0 : nil }
+        let active = selectedIndex.flatMap { (0..<visibleCount).contains($0) ? $0 : nil }
         let multiStrokeWidth: CGFloat = seriesList.count <= 4 ? 1.75 : 1.4
 
         Chart {
@@ -758,7 +772,7 @@ private struct StatementPlot: View {
                                 .foregroundStyle(LedgerStyle.plotIncome)
                                 .symbolSize(34)
                                 .accessibilityHidden(true)
-                        } else if active == nil && point.id == last {
+                        } else if active == nil && point.id == lastPlotted {
                             PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
                                 .foregroundStyle(LedgerStyle.plotIncome)
                                 .symbolSize(24)
@@ -780,11 +794,11 @@ private struct StatementPlot: View {
         .chartYScale(domain: bounds)
         .chartXSelection(value: $rawSelection)
         .onChange(of: rawSelection) { _, value in
-            guard let value, pointCount > 0 else {
+            guard let value, visibleCount > 0 else {
                 selectedIndex = nil
                 return
             }
-            let clamped = min(max(0, Int(value.rounded())), pointCount - 1)
+            let clamped = min(max(0, Int(value.rounded())), visibleCount - 1)
             if selectedIndex != clamped { selectedIndex = clamped }
         }
         .sensoryFeedback(.selection, trigger: selectedIndex) { _, next in next != nil }

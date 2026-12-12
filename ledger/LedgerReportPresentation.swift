@@ -584,3 +584,36 @@ enum StatementChartXAxis {
         "'\(String(format: "%02d", cal.component(.year, from: date) % 100))"
     }
 }
+
+/// Determines how many chart points should be plotted for a balance series so an
+/// incomplete period stops on today instead of flatlining to the right edge.
+enum StatementChartCutoff {
+    static func plottedCount(
+        dates: [Date],
+        cadence: LedgerChartCadence,
+        periodStart: Date?,
+        today: Date
+    ) -> Int {
+        guard !dates.isEmpty else { return 0 }
+        let cal = LedgerDates.calendar
+        let cutoff = cal.startOfDay(for: today)
+        let effectiveStart = periodStart.map { cal.startOfDay(for: $0) }
+        var count = 0
+        for (index, date) in dates.enumerated() {
+            let bucketStart: Date
+            switch cadence {
+            case .daily:
+                bucketStart = cal.startOfDay(for: date)
+            case .monthly:
+                let monthStart = cal.dateInterval(of: .month, for: date)?.start ?? cal.startOfDay(for: date)
+                bucketStart = index == 0 ? max(monthStart, effectiveStart ?? monthStart) : monthStart
+            }
+            if bucketStart <= cutoff {
+                count = index + 1
+            } else {
+                break
+            }
+        }
+        return count
+    }
+}
