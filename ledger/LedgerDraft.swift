@@ -54,7 +54,33 @@ enum LedgerDraft {
         return found
     }
 
-    static func postings(from transaction: LedgerTransaction, in document: LedgerDocument, decimalSeparator: String) -> [LedgerDraftPosting] {
+    struct Duplicate {
+        let date: Date
+        let flag: String
+        let payee: String
+        let memo: String
+        let tags: [String]
+        let postings: [LedgerDraftPosting]
+        let file: String
+    }
+
+    static func duplicate(of transaction: LedgerTransaction, in document: LedgerDocument,
+                          today: Date, decimalSeparator: String) -> Duplicate {
+        let day = LedgerDates.calendar.startOfDay(for: today)
+        let mapped = postings(from: transaction, in: document, decimalSeparator: decimalSeparator, fallbackDate: day)
+        return Duplicate(
+            date: day,
+            flag: "*",
+            payee: transaction.payee,
+            memo: transaction.narration,
+            tags: transaction.tags,
+            postings: mapped,
+            file: document.root
+        )
+    }
+
+    static func postings(from transaction: LedgerTransaction, in document: LedgerDocument,
+                         decimalSeparator: String, fallbackDate: Date? = nil) -> [LedgerDraftPosting] {
         let fallbackCurrency = document.operatingCurrencies.first ?? "CAD"
         let mapped = transaction.postings.map { posting -> LedgerDraftPosting in
             let units = posting.units
@@ -74,7 +100,7 @@ enum LedgerDraft {
         if mapped.count == 1 {
             return mapped + [.init(currency: mapped[0].currency, negative: !mapped[0].negative)]
         }
-        return initialPostings(in: document, context: nil, date: transaction.date)
+        return initialPostings(in: document, context: nil, date: fallbackDate ?? transaction.date)
     }
 
     static func formatQuantity(_ value: Decimal, places: Int?, decimalSeparator: String) -> String {

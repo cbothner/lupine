@@ -7,6 +7,8 @@ struct TransactionForm: View {
     let sample: Bool
     let save: (LedgerFiles.Change) async throws -> Void
     private let editingSource: LedgerSource?
+    private let formTitle: String
+    private let autoFocusPayee: Bool
     private let transactionFlag: String
     private let metadataLines: [String]
     private let onCancel: (() -> Void)?
@@ -38,6 +40,8 @@ struct TransactionForm: View {
             document: document,
             sample: sample,
             editingSource: nil,
+            title: "New Transaction",
+            autoFocusPayee: true,
             flag: "*",
             date: LedgerDates.calendar.startOfDay(for: .now),
             payee: "",
@@ -52,6 +56,31 @@ struct TransactionForm: View {
         )
     }
 
+    init(document: LedgerDocument, sample: Bool, duplicating transaction: LedgerTransaction, today: Date = .now,
+         onCancel: (() -> Void)? = nil, onSaved: (() -> Void)? = nil,
+         save: @escaping (LedgerFiles.Change) async throws -> Void) {
+        let separator = Locale.current.decimalSeparator ?? "."
+        let draft = LedgerDraft.duplicate(of: transaction, in: document, today: today, decimalSeparator: separator)
+        self.init(
+            document: document,
+            sample: sample,
+            editingSource: nil,
+            title: "Duplicate Transaction",
+            autoFocusPayee: false,
+            flag: draft.flag,
+            date: draft.date,
+            payee: draft.payee,
+            memo: draft.memo,
+            tags: draft.tags,
+            postings: draft.postings,
+            metadataLines: [],
+            file: draft.file,
+            onCancel: onCancel,
+            onSaved: onSaved,
+            save: save
+        )
+    }
+
     init(document: LedgerDocument, sample: Bool, editing transaction: LedgerTransaction, source: LedgerSource,
          onCancel: (() -> Void)? = nil, onSaved: (() -> Void)? = nil,
          save: @escaping (LedgerFiles.Change) async throws -> Void) {
@@ -61,6 +90,8 @@ struct TransactionForm: View {
             document: document,
             sample: sample,
             editingSource: source,
+            title: "Edit Transaction",
+            autoFocusPayee: false,
             flag: transaction.flag,
             date: transaction.date,
             payee: transaction.payee,
@@ -75,13 +106,16 @@ struct TransactionForm: View {
         )
     }
 
-    private init(document: LedgerDocument, sample: Bool, editingSource: LedgerSource?, flag: String,
-                 date: Date, payee: String, memo: String, tags: [String], postings: [LedgerDraftPosting],
-                 metadataLines: [String], file: String, onCancel: (() -> Void)?, onSaved: (() -> Void)?,
+    private init(document: LedgerDocument, sample: Bool, editingSource: LedgerSource?, title: String,
+                 autoFocusPayee: Bool, flag: String, date: Date, payee: String, memo: String,
+                 tags: [String], postings: [LedgerDraftPosting], metadataLines: [String], file: String,
+                 onCancel: (() -> Void)?, onSaved: (() -> Void)?,
                  save: @escaping (LedgerFiles.Change) async throws -> Void) {
         self.document = document
         self.sample = sample
         self.editingSource = editingSource
+        self.formTitle = title
+        self.autoFocusPayee = autoFocusPayee
         self.transactionFlag = flag
         self.metadataLines = metadataLines
         self.onCancel = onCancel
@@ -101,8 +135,6 @@ struct TransactionForm: View {
     }
 
     private var decimalSeparator: String { Locale.current.decimalSeparator ?? "." }
-
-    private var isEditing: Bool { editingSource != nil }
 
     private var pendingTagValid: Bool {
         tagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || LedgerDraft.normalizeTag(tagInput) != nil
@@ -180,19 +212,19 @@ struct TransactionForm: View {
                 #if os(iOS)
                 .safeAreaInset(edge: .bottom, spacing: 0) { keyboardBar }
                 .task {
-                    guard !isEditing else { return }
+                    guard autoFocusPayee else { return }
                     // The sheet's text fields can't become first responder during presentation.
                     try? await Task.sleep(for: .milliseconds(350))
                     if !Task.isCancelled, focus == nil { focus = .payee }
                 }
                 #else
-                .defaultFocus($focus, isEditing ? nil : .payee)
+                .defaultFocus($focus, autoFocusPayee ? .payee : nil)
                 #endif
             }
             .scrollDismissesKeyboard(.never)
             .foregroundStyle(LedgerStyle.ink)
             .background(LedgerStyle.background.ignoresSafeArea())
-            .ledgerNavigationTitle(isEditing ? "Edit Transaction" : "New Transaction")
+            .ledgerNavigationTitle(formTitle)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {

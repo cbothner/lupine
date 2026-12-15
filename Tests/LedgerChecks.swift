@@ -659,6 +659,35 @@ struct LedgerChecks {
                   formatted.contains("  time: \"18:30\"\n"),
                   "edit round-trip preserves flag, metadata, deduplicates tags, and appends new tag")
 
+        let duplicateToday = LedgerDates.parse("2026-12-14")!.addingTimeInterval(3600 * 14)
+        let dup = LedgerDraft.duplicate(of: hotel, in: taggedDoc, today: duplicateToday, decimalSeparator: ".")
+        try check(LedgerDates.iso(dup.date) == "2026-12-14" &&
+                  dup.flag == "*" &&
+                  dup.payee == "Hotel" &&
+                  dup.memo == "Stay" &&
+                  dup.tags == ["#trip-2026", "^receipt-9"] &&
+                  dup.file == taggedDoc.root &&
+                  dup.postings.count == 2 &&
+                  dup.postings[0].account == "Expenses:Travel" && dup.postings[0].quantity == "13.33" &&
+                  dup.postings[1].account == "Assets:Cash" && dup.postings[1].quantity == "10" &&
+                  dup.postings[1].negative && dup.postings[1].annotation == "@ 1.3333 CAD",
+                  "duplicate transaction defaults to today's start of day, clears flag, preserves fields and postings")
+        let dupFormatted = try require(LedgerDraft.formatTransaction(
+            date: dup.date,
+            flag: dup.flag,
+            payee: dup.payee,
+            memo: dup.memo,
+            tags: dup.tags,
+            postings: dup.postings,
+            decimalSeparator: "."
+        ), "formatted duplicate transaction")
+        let dupReparsed = Beancount.parse(Data(dupFormatted.utf8), path: dup.file)
+        try check(dupReparsed.document.notices.isEmpty && dupReparsed.document.transactions.count == 1 &&
+                  LedgerDates.iso(dupReparsed.document.transactions[0].date) == "2026-12-14" &&
+                  dupReparsed.document.transactions[0].flag == "*" &&
+                  !dupFormatted.contains("time:"),
+                  "formatted duplicate parses cleanly with today's date and without stale source metadata")
+
         // Balance assertion formatting edge cases (comma decimal separator, negative zero, invalid account).
         let commaBal = LedgerDraft.formatBalanceAssertion(
             date: LedgerDates.parse("2026-03-01")!,

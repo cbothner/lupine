@@ -418,6 +418,7 @@ private struct LedgerTab: View {
 
     private enum Sheet: Identifiable {
         case add(account: String?, source: Int), addBalance(account: String?, source: Int), dates, notices, acbAccounts
+        case duplicate(LedgerTransaction, source: Int)
         case transaction(LedgerTransaction, format: LedgerFormat, source: Int)
         case budgetEdit(LedgerBudgetEnvelope, LedgerBudgetMonth, LedgerBudgetReport, source: Int)
 
@@ -425,6 +426,7 @@ private struct LedgerTab: View {
             switch self {
             case .add: "add"
             case .addBalance: "add-balance"
+            case .duplicate(let tx, _): "duplicate:\(tx.id)"
             case .dates: "dates"
             case .notices: "notices"
             case .acbAccounts: "acb-accounts"
@@ -517,6 +519,9 @@ private struct LedgerTab: View {
                             jumpToAccount: { targetAccount, tx, currentScope, currentRange, currentCustom in
                                 jump(to: targetAccount, transaction: tx, fromScope: currentScope,
                                      range: currentRange, custom: currentCustom)
+                            },
+                            duplicate: { tx in
+                                duplicateTransaction(tx, source: route.scope.source)
                             }
                         )
                         .toolbar { ToolbarItem(placement: .primaryAction) { addButton(route.path, source: route.scope.source) } }
@@ -603,6 +608,9 @@ private struct LedgerTab: View {
                                 },
                                 jumpToAccount: { targetAccount, tx in
                                     jumpFromJournal(to: targetAccount, transaction: tx, source: presentedJournal.request.source)
+                                },
+                                duplicate: { tx in
+                                    duplicateTransaction(tx, source: presentedJournal.request.source)
                                 }
                             )
                         } else { openingPanel }
@@ -774,6 +782,11 @@ private struct LedgerTab: View {
         sheet = .transaction(transaction, format: format, source: source)
     }
 
+    private func duplicateTransaction(_ transaction: LedgerTransaction, source: Int) {
+        guard source == store.sourceID, store.canWrite else { return }
+        sheet = .duplicate(transaction, source: source)
+    }
+
     private func isBalanceAccount(_ account: String) -> Bool {
         switch store.document?.category(of: account) {
         case .assets, .liabilities, .equity: true
@@ -880,6 +893,14 @@ private struct LedgerTab: View {
         case .addBalance(let account, let source):
             if source == store.sourceID, let document = store.document {
                 BalanceAssertionForm(document: document, sample: store.isSample, account: account, today: today) {
+                    try await save($0, sourceID: source)
+                }
+                .environment(\.ledgerFormat, document.presentation.format)
+                .safeAreaInset(edge: .bottom) { writeStatus }
+            }
+        case .duplicate(let tx, let source):
+            if source == store.sourceID, let document = store.document {
+                TransactionForm(document: document, sample: store.isSample, duplicating: tx, today: today) {
                     try await save($0, sourceID: source)
                 }
                 .environment(\.ledgerFormat, document.presentation.format)
@@ -1002,6 +1023,7 @@ private struct AccountPage: View {
     let isActive: Bool
     let open: (LedgerTransaction, LedgerFormat) -> Void
     let jumpToAccount: (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void
+    let duplicate: (LedgerTransaction) -> Void
     @State private var range: LedgerRange
     @State private var custom: LedgerPeriod
     @State private var pickingDates = false
@@ -1013,7 +1035,8 @@ private struct AccountPage: View {
     init(route: AccountRoute, store: LedgerStore, reports: ReportBuilder,
          today: Date, isActive: Bool,
          open: @escaping (LedgerTransaction, LedgerFormat) -> Void,
-         jumpToAccount: @escaping (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void) {
+         jumpToAccount: @escaping (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void,
+         duplicate: @escaping (LedgerTransaction) -> Void) {
         self.route = route
         self.store = store
         self.reports = reports
@@ -1021,6 +1044,7 @@ private struct AccountPage: View {
         self.isActive = isActive
         self.open = open
         self.jumpToAccount = jumpToAccount
+        self.duplicate = duplicate
         _range = State(initialValue: route.range)
         _custom = State(initialValue: route.custom)
     }
@@ -1094,7 +1118,8 @@ private struct AccountPage: View {
                                 open: { tx in open(tx, report.format) },
                                 jumpToAccount: { targetAccount, tx in
                                     jumpToAccount(targetAccount, tx, activeScope, range, custom)
-                                }
+                                },
+                                duplicate: duplicate
                             )
                         } else {
                             LedgerLoadingSkeleton(layout: .account)

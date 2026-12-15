@@ -16,6 +16,7 @@ struct LedgerRegister: View {
     var highlightedTransactionID: String? = nil
     var open: (LedgerTransaction) -> Void
     var jumpToAccount: ((String, LedgerTransaction) -> Void)? = nil
+    var duplicate: ((LedgerTransaction) -> Void)? = nil
 
     var body: some View {
         if days.isEmpty {
@@ -32,16 +33,27 @@ struct LedgerRegister: View {
                     let jumpTargets = jumpToAccount == nil
                         ? []
                         : LedgerRegisterJumpTargets.accounts(for: row.transaction, currentAccount: account)
+                    let onDuplicate: (() -> Void)? = if canWrite, let duplicate {
+                        { duplicate(row.transaction) }
+                    } else {
+                        nil
+                    }
+                    let onJump: ((String) -> Void)? = if let jumpToAccount, !jumpTargets.isEmpty {
+                        { target in jumpToAccount(target, row.transaction) }
+                    } else {
+                        nil
+                    }
                     let entry = JournalEntryView(row: row, account: account, focusedAccounts: focusedAccounts,
                                                  preferredCurrency: preferredCurrency, useRowSummary: useRowSummary,
                                                  highlighted: highlightedTransactionID == row.transaction.id)
                     Group {
-                        if let jumpToAccount, !jumpTargets.isEmpty {
+                        if onJump != nil || onDuplicate != nil {
                             RegisterContextMenuRow(
                                 targets: jumpTargets,
                                 entry: entry,
                                 onTap: { open(row.transaction) },
-                                onJump: { target in jumpToAccount(target, row.transaction) }
+                                onJump: onJump,
+                                onDuplicate: onDuplicate
                             )
                             .accessibilityAddTraits(.isButton)
                         } else {
@@ -55,6 +67,11 @@ struct LedgerRegister: View {
                     .accessibilityHint(canWrite && row.transaction.source != nil ? "Opens transaction details, where you can edit it." : "Opens transaction details.")
                     .accessibilityInputLabels(["Open \(row.transaction.headline)"])
                     .accessibilityAction(named: Text("Open transaction")) { open(row.transaction) }
+                    .accessibilityActions {
+                        if let onDuplicate {
+                            Button("Duplicate transaction", action: onDuplicate)
+                        }
+                    }
                     if row.id != day.rows.last?.id {
                         LedgerRule(opacity: 0.7).padding(.leading, LedgerStyle.margin)
                     }
@@ -241,11 +258,12 @@ private struct RegisterContextMenuRow<Entry: View>: UIViewRepresentable {
     let targets: [String]
     let entry: Entry
     let onTap: () -> Void
-    let onJump: (String) -> Void
+    let onJump: ((String) -> Void)?
+    let onDuplicate: (() -> Void)?
     @Environment(\.ledgerFormat) private var format
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(targets: targets, onTap: onTap, onJump: onJump)
+        Coordinator(targets: targets, onTap: onTap, onJump: onJump, onDuplicate: onDuplicate)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -271,6 +289,7 @@ private struct RegisterContextMenuRow<Entry: View>: UIViewRepresentable {
         context.coordinator.targets = targets
         context.coordinator.onTap = onTap
         context.coordinator.onJump = onJump
+        context.coordinator.onDuplicate = onDuplicate
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
@@ -289,12 +308,15 @@ private struct RegisterContextMenuRow<Entry: View>: UIViewRepresentable {
     final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
         var targets: [String]
         var onTap: () -> Void
-        var onJump: (String) -> Void
+        var onJump: ((String) -> Void)?
+        var onDuplicate: (() -> Void)?
 
-        init(targets: [String], onTap: @escaping () -> Void, onJump: @escaping (String) -> Void) {
+        init(targets: [String], onTap: @escaping () -> Void,
+             onJump: ((String) -> Void)?, onDuplicate: (() -> Void)?) {
             self.targets = targets
             self.onTap = onTap
             self.onJump = onJump
+            self.onDuplicate = onDuplicate
         }
 
         @objc func handleTap() {
@@ -310,19 +332,33 @@ private struct RegisterContextMenuRow<Entry: View>: UIViewRepresentable {
         func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                     configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
             let targets = self.targets
-            guard !targets.isEmpty else { return nil }
             let onJump = self.onJump
-            let actions = targets.map { target in
-                UIAction(
-                    title: LedgerAccountNames.short(target),
-                    subtitle: Self.parentBreadcrumb(for: target),
-                    image: UIImage(systemName: "arrow.turn.down.right")
+            let onDuplicate = self.onDuplicate
+            var sections: [UIMenuElement] = []
+            if let onDuplicate {
+                let duplicateAction = UIAction(
+                    title: "Duplicate",
+                    image: UIImage(systemName: "plus.square.on.square")
                 ) { _ in
-                    onJump(target)
+                    onDuplicate()
                 }
+                sections.append(UIMenu(title: "", options: .displayInline, children: [duplicateAction]))
             }
+            if let onJump, !targets.isEmpty {
+                let actions = targets.map { target in
+                    UIAction(
+                        title: LedgerAccountNames.short(target),
+                        subtitle: Self.parentBreadcrumb(for: target),
+                        image: UIImage(systemName: "arrow.turn.down.right")
+                    ) { _ in
+                        onJump(target)
+                    }
+                }
+                sections.append(UIMenu(title: "View in Account", options: .displayInline, children: actions))
+            }
+            guard !sections.isEmpty else { return nil }
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-                UIMenu(title: "View in Account", children: actions)
+                UIMenu(title: "", children: sections)
             }
         }
 

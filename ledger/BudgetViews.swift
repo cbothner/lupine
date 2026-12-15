@@ -662,7 +662,19 @@ struct BudgetAllocationSheet: View {
     @State private var scope: LedgerBudgetEditScope
     @State private var saving = false
     @State private var error: String?
-    @State private var openTransaction: LedgerTransaction?
+    private enum TransactionSheetKind: Identifiable {
+        case view(LedgerTransaction)
+        case duplicate(LedgerTransaction)
+
+        var id: String {
+            switch self {
+            case .view(let tx): tx.id
+            case .duplicate(let tx): "duplicate:\(tx.id)"
+            }
+        }
+    }
+
+    @State private var presentedTransaction: TransactionSheetKind?
 
     private let initialMode: Mode
     private let initialNegative: Bool
@@ -817,16 +829,23 @@ struct BudgetAllocationSheet: View {
                         today: today,
                         preferredCurrency: report.primaryCurrency,
                         canWrite: canWrite,
-                        open: { openTransaction = $0 }
+                        open: { presentedTransaction = .view($0) },
+                        duplicate: { presentedTransaction = .duplicate($0) }
                     )
                 }
         }
         .tint(LedgerStyle.accent)
         .presentationDetents([.medium, .large])
         .interactiveDismissDisabled(saving)
-        .sheet(item: $openTransaction) { tx in
-            TransactionSheet(transaction: tx, document: document, sample: isSample, canWrite: canWrite, save: save)
-                .environment(\.ledgerFormat, format)
+        .sheet(item: $presentedTransaction) { item in
+            switch item {
+            case .view(let tx):
+                TransactionSheet(transaction: tx, document: document, sample: isSample, canWrite: canWrite, save: save)
+                    .environment(\.ledgerFormat, format)
+            case .duplicate(let tx):
+                TransactionForm(document: document, sample: isSample, duplicating: tx, today: today, save: save)
+                    .environment(\.ledgerFormat, format)
+            }
         }
     }
 
@@ -1171,6 +1190,7 @@ private struct EnvelopeTransactionsView: View {
     let preferredCurrency: String
     let canWrite: Bool
     let open: (LedgerTransaction) -> Void
+    let duplicate: (LedgerTransaction) -> Void
 
     private var days: [LedgerJournalDay] {
         var result: [LedgerJournalDay] = []
@@ -1211,7 +1231,8 @@ private struct EnvelopeTransactionsView: View {
                     preferredCurrency: preferredCurrency,
                     useRowSummary: true,
                     canWrite: canWrite,
-                    open: open
+                    open: open,
+                    duplicate: duplicate
                 )
             }
             .padding(.bottom, 24)
