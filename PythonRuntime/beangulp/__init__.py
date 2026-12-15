@@ -1,4 +1,4 @@
-"""Lightweight pure-Python beangulp compatibility layer for Ledger iOS."""
+"""Lightweight pure-Python beangulp compatibility layer for Lupine iOS."""
 from __future__ import annotations
 
 import warnings

@@ -1,0 +1,155 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "display-p3:0.8620,0.6880,0.9680,1.0000",
+          "display-p3:0.5450,0.4220,0.9280,1.0000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "display-p3:0.1680,0.1060,0.2900,1.0000",
+          "display-p3:0.0560,0.0320,0.1250,1.0000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "lupine-front-crown.svg",
+          "name": "Lupine Crown"
+        }
+      ],
+      "lighting": "combined",
+      "name": "Lupine Crown",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.32
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "lupine-back-raceme.svg",
+          "name": "Lupine Back Florets"
+        }
+      ],
+      "lighting": "combined",
+      "name": "Lupine Florets",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.34
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.1
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "lupine-stem.svg",
+          "name": "Stem"
+        },
+        {
+          "glass": true,
+          "image-name": "lupine-leaf-left.svg",
+          "name": "Left Leaf"
+        },
+        {
+          "glass": true,
+          "image-name": "lupine-leaf-right.svg",
+          "name": "Right Leaf"
+        }
+      ],
+      "lighting": "individual",
+      "name": "Lupine Foliage",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.3
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.1
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "hidden-specializations": [
+            {
+              "appearance": "dark",
+              "value": true
+            }
+          ],
+          "image-name": "ledger-page-light.svg",
+          "name": "Ledger Page Light",
+          "opacity-specializations": [
+            {
+              "appearance": "tinted",
+              "value": 0.44
+            }
+          ]
+        },
+        {
+          "glass": true,
+          "hidden-specializations": [
+            {
+              "value": true
+            },
+            {
+              "appearance": "dark",
+              "value": false
+            }
+          ],
+          "image-name": "ledger-page-dark.svg",
+          "name": "Ledger Page Dark"
+        }
+      ],
+      "name": "Ledger Page",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.34
+      },
+      "specular": true,
+      "translucency-specializations": [
+        {
+          "value": {
+            "enabled": true,
+            "value": 0.05
+          }
+        },
+        {
+          "appearance": "tinted",
+          "value": {
+            "enabled": true,
+            "value": 0.56
+          }
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}

@@ -9,14 +9,14 @@ from typing import Any
 
 def _call_native_pdf(payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        import _ledger_native  # type: ignore
+        import _lupine_native  # type: ignore
 
-        raw = _ledger_native.pdf_extract(json.dumps(payload))
+        raw = _lupine_native.pdf_extract(json.dumps(payload))
         return json.loads(raw)
     except ImportError:
         pass
 
-    cache_path = os.environ.get("LEDGER_PDF_CACHE")
+    cache_path = os.environ.get("LUPINE_PDF_CACHE")
     if cache_path and os.path.isfile(cache_path):
         cache = json.loads(Path(cache_path).read_text(encoding="utf-8"))
         key = str(Path(payload["path"]).resolve())

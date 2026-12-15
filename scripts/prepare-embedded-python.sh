@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Xcode Run Script build phase for the `ledger` app target.
+# Xcode Run Script build phase for the `Lupine` app target.
 # - Copies our pure-Python runtime (beancount/beangulp/pdfplumber shims + runner)
 #   into the app bundle resources on all platforms.
 # - On iOS (device & simulator), installs the CPython 3.13 stdlib from
