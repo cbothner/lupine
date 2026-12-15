@@ -229,6 +229,7 @@ struct ImportDraftItem: Identifiable, Hashable, Sendable {
             }
             switch LedgerDraft.status(drafts, decimalSeparator: decimalSeparator, booking: document.booking) {
             case .balanced: return .valid
+            case .autoBalanced: return .autoBalanced
             case .needsBooking: return .needsBooking
             case .unbalanced(let totals): return .unbalanced(totals)
             case .incomplete: return .invalid("Complete all postings.")

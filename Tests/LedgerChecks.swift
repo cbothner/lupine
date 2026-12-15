@@ -434,6 +434,49 @@ struct LedgerChecks {
                     LedgerDraftPosting(account: "Expenses:Tax", quantity: "0,50", currency: "CAD"),
                     LedgerDraftPosting(account: "Assets:Wallet", currency: "CAD", negative: true)]
         try check(LedgerDraft.fill(legs, decimalSeparator: ",")?.amount == -5, "form remainder for a split")
+        try check(LedgerDraft.status(legs, decimalSeparator: ",") == .autoBalanced &&
+                  LedgerDraft.status(legs, decimalSeparator: ",").canSave,
+                  "single blank amount is savable via Beancount auto-balancing")
+        let autoText = try require(LedgerDraft.formatTransaction(
+            date: LedgerDates.parse("2026-12-14")!,
+            payee: "Bakery",
+            memo: "Lunch",
+            tags: [],
+            postings: legs,
+            decimalSeparator: ","
+        ), "formatted auto-balanced transaction")
+        try check(autoText.hasSuffix("\n  Assets:Wallet"),
+                  "auto-balanced leg omits amount and currency")
+        let autoDoc = SampleLedger.load(Data("""
+            2024-01-01 open Expenses:Food
+            2024-01-01 open Expenses:Tax
+            2024-01-01 open Assets:Wallet
+            \(autoText)
+            """.utf8))
+        try check(autoDoc.notices.isEmpty &&
+                  autoDoc.transactions.count == 1 &&
+                  autoDoc.transactions[0].postings.last?.units == LedgerAmount(number: -5, currency: "CAD"),
+                  "auto-balanced transaction books missing amount through Beancount interpolation")
+
+        var annotatedBlank = legs
+        annotatedBlank[2].annotation = "@ 1.25 CAD"
+        try check(LedgerDraft.status(annotatedBlank, decimalSeparator: ",") == .invalid &&
+                  LedgerDraft.formatTransaction(date: LedgerDates.parse("2026-12-14")!, payee: "", memo: "Bad", tags: [],
+                                                postings: annotatedBlank, decimalSeparator: ",") == nil,
+                  "blank posting with price/cost annotation is invalid")
+
+        var twoBlanks = legs
+        twoBlanks[1].quantity = ""
+        try check(LedgerDraft.status(twoBlanks, decimalSeparator: ",") == .incomplete &&
+                  LedgerDraft.formatTransaction(date: LedgerDates.parse("2026-12-14")!, payee: "", memo: "Bad", tags: [],
+                                                postings: twoBlanks, decimalSeparator: ",") == nil,
+                  "multiple blank amounts cannot be auto-balanced")
+
+        var invalidOther = legs
+        invalidOther[0].quantity = "abc"
+        try check(LedgerDraft.status(invalidOther, decimalSeparator: ",") == .invalid,
+                  "auto-balance still validates non-blank posting amounts")
+
         legs[2].quantity = "5"
         try check(LedgerDraft.status(legs, decimalSeparator: ",") == .balanced, "three-leg draft balances")
         legs[2].currency = "USD"

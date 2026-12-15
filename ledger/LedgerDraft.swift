@@ -8,12 +8,22 @@ struct LedgerDraftPosting: Identifiable {
     var negative = false
     var annotation = ""
 
+    var isAutoAmount: Bool {
+        quantity.trimmingCharacters(in: .whitespaces).isEmpty
+            && annotation.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
     func line(decimalSeparator: String) -> String? {
-        guard let account, Beancount.validAccount(account), Beancount.validCurrency(currency) else { return nil }
+        guard let account, Beancount.validAccount(account) else { return nil }
         let number = quantity.trimmingCharacters(in: .whitespaces)
             .replacingOccurrences(of: decimalSeparator, with: ".")
         let suffix = annotation.trimmingCharacters(in: .whitespaces)
-        guard number.range(of: #"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$"#, options: .regularExpression) != nil,
+        if number.isEmpty {
+            guard suffix.isEmpty else { return nil }
+            return "  \(account)"
+        }
+        guard Beancount.validCurrency(currency),
+              number.range(of: #"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$"#, options: .regularExpression) != nil,
               Beancount.decimal(number) != nil,
               !suffix.contains(where: \.isNewline), !suffix.contains("\0"),
               suffix.isEmpty || suffix.hasPrefix("{") || suffix.hasPrefix("@") else { return nil }
@@ -151,6 +161,7 @@ enum LedgerDraft {
     static func formatTransaction(date: Date, flag: String = "*", payee: String, memo: String,
                                   tags: [String], postings: [LedgerDraftPosting],
                                   metadataLines: [String] = [], decimalSeparator: String) -> String? {
+        guard postings.filter(\.isAutoAmount).count <= 1 else { return nil }
         let lines = postings.compactMap { $0.line(decimalSeparator: decimalSeparator) }
         guard lines.count == postings.count, lines.count >= 2 else { return nil }
         let party = payee.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -221,15 +232,24 @@ enum LedgerDraft {
         case invalid
         case unbalanced(LedgerTotals)
         case balanced
+        case autoBalanced
         case needsBooking
 
-        var canSave: Bool { self == .balanced || self == .needsBooking }
+        var canSave: Bool { self == .balanced || self == .autoBalanced || self == .needsBooking }
     }
 
     static func status(_ drafts: [LedgerDraftPosting], decimalSeparator: String,
                        booking: LedgerBookingOptions? = nil) -> Status {
-        guard drafts.count >= 2,
-              drafts.allSatisfy({ $0.account != nil && !$0.quantity.trimmingCharacters(in: .whitespaces).isEmpty }) else { return .incomplete }
+        guard drafts.count >= 2, drafts.allSatisfy({ $0.account != nil }) else { return .incomplete }
+        let blankPostings = drafts.filter { $0.quantity.trimmingCharacters(in: .whitespaces).isEmpty }
+        if blankPostings.count > 1 { return .incomplete }
+        if blankPostings.count == 1 {
+            guard blankPostings[0].isAutoAmount else { return .invalid }
+            for draft in drafts where !draft.isAutoAmount {
+                guard let post = parse(draft, decimalSeparator: decimalSeparator), post.units != nil else { return .invalid }
+            }
+            return .autoBalanced
+        }
         var totals = LedgerTotals()
         var magnitude: [String: Decimal] = [:]
         var parsed: [LedgerPosting] = []

@@ -146,7 +146,10 @@ struct TransactionForm: View {
     }
 
     private var accountsValid: Bool {
-        postings.allSatisfy { openAccount($0.account)?.accepts($0.currency) == true }
+        postings.allSatisfy { posting in
+            guard let account = openAccount(posting.account) else { return false }
+            return posting.isAutoAmount || account.accepts(posting.currency)
+        }
     }
 
     var body: some View {
@@ -465,7 +468,11 @@ struct TransactionForm: View {
             VStack(spacing: 0) {
                 ForEach(postings) { posting in
                     if posting.id != postings.first?.id { LedgerRule() }
-                    postingRow(postingBinding(for: posting), remainder: fill?.id == posting.id ? fill?.amount : nil)
+                    postingRow(
+                        postingBinding(for: posting),
+                        remainder: fill?.id == posting.id ? fill?.amount : nil,
+                        isAutoBalancedLeg: status == .autoBalanced && posting.isAutoAmount
+                    )
                 }
                 LedgerRule()
                 Button {
@@ -488,7 +495,7 @@ struct TransactionForm: View {
         }
     }
 
-    private func postingRow(_ posting: Binding<LedgerDraftPosting>, remainder: Decimal?) -> some View {
+    private func postingRow(_ posting: Binding<LedgerDraftPosting>, remainder: Decimal?, isAutoBalancedLeg: Bool) -> some View {
         let id = posting.wrappedValue.id
         let account = posting.wrappedValue.account
         let validAccount = openAccount(account) != nil
@@ -496,9 +503,9 @@ struct TransactionForm: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text(verbatim: negative ? "↓" : "↑")
+                Text(verbatim: isAutoBalancedLeg ? "≈" : (negative ? "↓" : "↑"))
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(negative ? LedgerStyle.clay : LedgerStyle.positive)
+                    .foregroundStyle(isAutoBalancedLeg ? LedgerStyle.muted : (negative ? LedgerStyle.clay : LedgerStyle.positive))
                     .frame(width: 12, alignment: .center)
                     .accessibilityHidden(true)
 
@@ -537,6 +544,14 @@ struct TransactionForm: View {
                         Button("Add Price or Cost…") {
                             expandedAnnotations.insert(id)
                             focus = .annotation(id)
+                        }
+                    }
+                    if !posting.wrappedValue.isAutoAmount {
+                        Button("Leave Amount Auto-Balanced") {
+                            if focus == .annotation(id) { focus = .amount(id) }
+                            posting.quantity.wrappedValue = ""
+                            posting.annotation.wrappedValue = ""
+                            expandedAnnotations.remove(id)
                         }
                     }
                     if postings.count > 2 {
@@ -586,7 +601,7 @@ struct TransactionForm: View {
                 .accessibilityLabel(negative ? "Negative amount" : "Positive amount")
                 .accessibilityHint("Switch sign")
 
-                TextField("0.00", text: posting.quantity)
+                TextField(isAutoBalancedLeg ? "Auto-balance" : "0.00", text: posting.quantity)
                     .font(.subheadline.weight(.medium).monospacedDigit())
                     .focused($focus, equals: .amount(id))
                     .ledgerDecimalInput()
@@ -940,11 +955,13 @@ struct TransactionForm: View {
             EmptyView()
         case .invalid:
             badgeLabel("Check amount", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
-        case .balanced, .needsBooking:
+        case .balanced, .autoBalanced, .needsBooking:
             if !accountsValid {
                 badgeLabel("Check accounts", icon: "exclamationmark.circle", tint: LedgerStyle.clay)
             } else if status == .balanced {
                 badgeLabel("Balanced", icon: "checkmark", tint: LedgerStyle.positive)
+            } else if status == .autoBalanced {
+                badgeLabel("Auto-balanced", icon: "equal.circle", tint: LedgerStyle.accent)
             } else {
                 badgeLabel("Lots checked on save", icon: "equal.circle", tint: LedgerStyle.muted)
             }
