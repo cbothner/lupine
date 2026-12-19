@@ -589,6 +589,19 @@ struct LupineChecks {
         let long = report(.custom, today: today, custom: .init(start: LedgerDates.parse("2023-12-20"), end: today))
         try check(long.chartCadence == .monthly && dates(long) == ["2023-12-31"] + dates(year) &&
                   long.points.first?.income.values.isEmpty == true, "long custom ranges use months but exclude flow before the selected start")
+
+        try check(LedgerPeriod.previousYears(firstDate: nil, today: today).isEmpty &&
+                  LedgerPeriod.previousYears(firstDate: LedgerDates.parse("2024-01-01"), today: today).isEmpty &&
+                  LedgerPeriod.previousYears(firstDate: LedgerDates.parse("2021-06-15"), today: today) == [2023, 2022, 2021],
+                  "previousYears returns prior years descending and omits current/empty ranges")
+        let year2023 = try require(LedgerPeriod.calendarYear(2023), "calendarYear constructs a full year")
+        try check(year2023.start.map(LedgerDates.iso) == "2023-01-01" &&
+                  LedgerDates.iso(year2023.end) == "2023-12-31" &&
+                  year2023.exactCalendarYear == 2023 &&
+                  LedgerRange.custom.chartCadence(for: year2023) == .monthly &&
+                  custom.exactCalendarYear == nil &&
+                  LedgerPeriod(start: nil, end: year2023.end).exactCalendarYear == nil,
+                  "calendarYear and exactCalendarYear match full calendar years cleanly")
     }
 
     static func transactionEntry() throws {

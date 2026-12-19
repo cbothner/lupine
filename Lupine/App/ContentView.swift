@@ -715,7 +715,8 @@ private struct LedgerTab: View {
                         range: $range,
                         custom: $custom,
                         currentPeriod: period,
-                        firstTransactionDate: document.transactions.first?.date
+                        firstTransactionDate: document.transactions.first?.date,
+                        today: today
                     ) { sheet = .dates }
                     valuation
                     Spacer(minLength: 4)
@@ -1025,11 +1026,36 @@ private struct LedgerPeriodMenu: View {
     @Binding var custom: LedgerPeriod
     var currentPeriod: LedgerPeriod
     var firstTransactionDate: Date?
+    var today: Date
     var openCustom: () -> Void
 
     var body: some View {
+        let years = LedgerPeriod.previousYears(firstDate: firstTransactionDate, today: today)
+        let selectedYear = range == .custom
+            ? custom.exactCalendarYear.flatMap { years.contains($0) ? $0 : nil }
+            : nil
+        let chipTitle = selectedYear.map(String.init) ?? range.rawValue
+
         Menu {
             ForEach(LedgerRange.allCases) { value in
+                if value == .all, !years.isEmpty {
+                    Menu("Previous years") {
+                        ForEach(years, id: \.self) { year in
+                            Button {
+                                if let yearPeriod = LedgerPeriod.calendarYear(year) {
+                                    custom = yearPeriod
+                                    range = .custom
+                                }
+                            } label: {
+                                if selectedYear == year {
+                                    Label { Text(verbatim: "\(year)") } icon: { Image(systemName: "checkmark") }
+                                } else {
+                                    Text(verbatim: "\(year)")
+                                }
+                            }
+                        }
+                    }
+                }
                 Button {
                     if value == .custom {
                         if range != .custom {
@@ -1040,15 +1066,18 @@ private struct LedgerPeriodMenu: View {
                         range = value
                     }
                 } label: {
-                    if range == value { Label(value.rawValue, systemImage: "checkmark") }
-                    else { Text(value.rawValue) }
+                    if range == value && (value != .custom || selectedYear == nil) {
+                        Label(value.rawValue, systemImage: "checkmark")
+                    } else {
+                        Text(value.rawValue)
+                    }
                 }
             }
         } label: {
-            LedgerFilterChip(title: range == .custom ? "Custom" : range.rawValue, symbol: "calendar")
+            LedgerFilterChip(title: chipTitle, symbol: "calendar")
         }
         .ledgerInlineMenu()
-        .accessibilityLabel("Period: \(range.rawValue)")
+        .accessibilityLabel("Period: \(chipTitle)")
     }
 }
 
@@ -1231,7 +1260,8 @@ private struct AccountPage: View {
             range: $range,
             custom: $custom,
             currentPeriod: period,
-            firstTransactionDate: store.document?.transactions.first?.date
+            firstTransactionDate: store.document?.transactions.first?.date,
+            today: today
         ) { pickingDates = true }
     }
 }

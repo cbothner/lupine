@@ -946,6 +946,33 @@ struct LedgerPeriod: Hashable, Sendable {
     var end: Date
 
     func includes(_ date: Date) -> Bool { date >= start ?? .distantPast && date <= end }
+
+    static func calendarYear(_ year: Int) -> LedgerPeriod? {
+        let cal = LedgerDates.calendar
+        guard let anchor = cal.date(from: DateComponents(year: year, month: 1, day: 1)),
+              let interval = cal.dateInterval(of: .year, for: anchor) else { return nil }
+        return .init(start: interval.start, end: LedgerDates.adding(-1, to: interval.end))
+    }
+
+    var exactCalendarYear: Int? {
+        guard let start else { return nil }
+        let cal = LedgerDates.calendar
+        let s = cal.dateComponents([.year, .month, .day], from: start)
+        let e = cal.dateComponents([.year, .month, .day], from: end)
+        guard let year = s.year, s.year == e.year,
+              s.month == 1, s.day == 1,
+              e.month == 12, e.day == 31 else { return nil }
+        return year
+    }
+
+    static func previousYears(firstDate: Date?, today: Date) -> [Int] {
+        guard let firstDate else { return [] }
+        let cal = LedgerDates.calendar
+        let currentYear = cal.component(.year, from: today)
+        let firstYear = cal.component(.year, from: firstDate)
+        guard firstYear < currentYear else { return [] }
+        return Array((firstYear..<currentYear).reversed())
+    }
 }
 
 enum LedgerChartCadence: Hashable, Sendable {
