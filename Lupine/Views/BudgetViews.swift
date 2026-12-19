@@ -890,8 +890,7 @@ struct BudgetAllocationSheet: View {
                 Button("Cancel") { dismiss() }.disabled(saving)
             }
             ToolbarItem(placement: .confirmationAction) {
-                if saving { ProgressView() }
-                else { Button("Save", action: submit).fontWeight(.semibold).disabled(!canSubmit) }
+                LedgerSaveToolbarButton(saving: saving, disabled: !canSubmit, action: submit)
             }
         }
         .disabled(saving)

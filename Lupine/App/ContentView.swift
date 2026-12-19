@@ -670,7 +670,7 @@ private struct LedgerTab: View {
     @ViewBuilder private var openingPanel: some View {
         switch store.state {
         case .starting, .opening, .ready, .stale:
-            LedgerLoadingSkeleton(layout: loadingLayout)
+            LedgerDelayedSkeleton(layout: loadingLayout)
         case .empty:
             VStack(alignment: .leading, spacing: 8) {
                 Text("No ledger open").font(.headline)
@@ -1122,7 +1122,7 @@ private struct AccountPage: View {
                                 duplicate: duplicate
                             )
                         } else {
-                            LedgerLoadingSkeleton(layout: .account)
+                            LedgerDelayedSkeleton(layout: .account)
                         }
                     }
                     .scrollTargetLayout()
@@ -1206,6 +1206,13 @@ private struct LedgerPage<Content: View>: View {
         case coldStart
         case refresh(String)
         case stale(String, busy: Bool)
+
+        var isLoading: Bool {
+            switch self {
+            case .coldStart, .refresh: true
+            case .none, .stale: false
+            }
+        }
     }
 
     let store: LedgerStore
@@ -1215,6 +1222,7 @@ private struct LedgerPage<Content: View>: View {
     var refreshable = true
     var opaqueNavBar = true
     @ViewBuilder var content: Content
+    @State private var showLoading = false
 
     private var overlayMode: OverlayMode {
         if !hasReport {
@@ -1241,6 +1249,8 @@ private struct LedgerPage<Content: View>: View {
 
     var body: some View {
         let mode = overlayMode
+        let isLoading = mode.isLoading
+        let visibleMode: OverlayMode = isLoading && !showLoading ? .none : mode
         Group {
             if refreshable {
                 content
@@ -1250,11 +1260,12 @@ private struct LedgerPage<Content: View>: View {
                 content
             }
         }
+        .environment(\.ledgerShowLoading, isLoading && showLoading)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(LedgerStyle.background.ignoresSafeArea())
         .overlay {
             ZStack {
-                if case .coldStart = mode {
+                if case .coldStart = visibleMode {
                     VStack {
                         Spacer()
                         LedgerColdStartCard()
@@ -1265,11 +1276,11 @@ private struct LedgerPage<Content: View>: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            .animation(.snappy(duration: 0.24), value: mode)
+            .animation(.snappy(duration: 0.24), value: visibleMode)
         }
         .overlay(alignment: .bottom) {
             ZStack {
-                switch mode {
+                switch visibleMode {
                 case .refresh(let title):
                     LedgerRefreshPill(title: title)
                         .transition(
@@ -1292,7 +1303,16 @@ private struct LedgerPage<Content: View>: View {
             }
             .padding(.horizontal, LedgerStyle.margin)
             .padding(.bottom, 10)
-            .animation(.snappy(duration: 0.24), value: mode)
+            .animation(.snappy(duration: 0.24), value: visibleMode)
+        }
+        .onChange(of: isLoading) { _, waiting in
+            if !waiting { showLoading = false }
+        }
+        .task(id: isLoading) {
+            guard isLoading else { return }
+            showLoading = false
+            guard (try? await Task.sleep(for: LedgerLoadingDelay.threshold)) != nil, !Task.isCancelled else { return }
+            showLoading = true
         }
         #if os(iOS)
         .modifier(LedgerNavBarStyle(opaque: opaqueNavBar))

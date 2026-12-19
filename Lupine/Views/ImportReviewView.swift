@@ -36,6 +36,7 @@ struct ImportReviewView: View {
     @State private var editingItem: ImportDraftItem?
     @State private var quickAccountTarget: QuickAccountTarget?
     @State private var saving = false
+    @State private var showSavingSpinner = false
     @State private var saveError: String?
     @State private var runError: String?
     @State private var showTraceback = false
@@ -133,6 +134,7 @@ struct ImportReviewView: View {
         }
         .tint(LedgerStyle.accent)
         .interactiveDismissDisabled(saving)
+        .ledgerDelayedFlag(saving, into: $showSavingSpinner)
         .sheet(item: $editingItem) { item in
             if let document = store.document {
                 ImportTransactionEditor(item: item, document: document) { updated in
@@ -181,15 +183,16 @@ struct ImportReviewView: View {
     }
 
     private var waitingForLedgerView: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-            Text("Loading ledger…")
-                .font(.subheadline.weight(.medium))
-            Text(verbatim: file.displayName)
-                .font(.caption)
-                .foregroundStyle(LedgerStyle.muted)
+        LedgerDelayedLoading {
+            VStack(spacing: 14) {
+                ProgressView()
+                Text("Loading ledger…")
+                    .font(.subheadline.weight(.medium))
+                Text(verbatim: file.displayName)
+                    .font(.caption)
+                    .foregroundStyle(LedgerStyle.muted)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var extractingView: some View {
@@ -899,7 +902,7 @@ struct ImportReviewView: View {
                     Task { await commitItems(acceptedItems, document: document) }
                 } label: {
                     HStack(spacing: 8) {
-                        if saving {
+                        if saving && showSavingSpinner {
                             ProgressView().controlSize(.small).tint(.white)
                         }
                         Text(commitButtonTitle(count: count))
@@ -920,7 +923,7 @@ struct ImportReviewView: View {
     }
 
     private func commitButtonTitle(count: Int) -> String {
-        if saving { return "Importing…" }
+        if saving && showSavingSpinner { return "Importing…" }
         if count == 0 {
             return pendingItems.isEmpty ? "All Entries Imported" : "Select Entries to Import"
         }

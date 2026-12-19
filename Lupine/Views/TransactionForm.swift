@@ -236,12 +236,11 @@ struct TransactionForm: View {
                     .disabled(saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if saving { ProgressView() }
-                    else {
-                        Button("Save", action: submit)
-                            .fontWeight(.semibold)
-                            .disabled(!status.canSave || !accountsValid || !pendingTagValid)
-                    }
+                    LedgerSaveToolbarButton(
+                        saving: saving,
+                        disabled: !status.canSave || !accountsValid || !pendingTagValid,
+                        action: submit
+                    )
                 }
             }
             .disabled(saving)
@@ -1030,7 +1029,7 @@ struct TransactionForm: View {
     }
 
     private func deleteTransaction() {
-        guard let source = editingSource else { return }
+        guard !saving, let source = editingSource else { return }
         focus = nil
         saving = true
         error = nil
@@ -1046,7 +1045,7 @@ struct TransactionForm: View {
     }
 
     private func submit() {
-        guard accountsValid,
+        guard !saving, accountsValid,
               LedgerDraft.status(postings, decimalSeparator: decimalSeparator, booking: document.booking).canSave,
               pendingTagValid else { return }
         var effectiveTags = tags
@@ -1535,12 +1534,7 @@ struct BalanceAssertionForm: View {
                         .disabled(saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if saving { ProgressView() }
-                    else {
-                        Button("Save", action: submit)
-                            .fontWeight(.semibold)
-                            .disabled(!canSave)
-                    }
+                    LedgerSaveToolbarButton(saving: saving, disabled: !canSave, action: submit)
                 }
             }
             .disabled(saving)
@@ -1931,7 +1925,7 @@ struct BalanceAssertionForm: View {
     #endif
 
     private func submit() {
-        guard canSave,
+        guard !saving, canSave,
               let text = LedgerDraft.formatBalanceAssertion(
                 date: date,
                 account: account,

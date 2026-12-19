@@ -1,5 +1,101 @@
 import SwiftUI
 
+enum LedgerLoadingDelay {
+    static let threshold: Duration = .milliseconds(500)
+}
+
+private struct LedgerShowLoadingKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var ledgerShowLoading: Bool {
+        get { self[LedgerShowLoadingKey.self] }
+        set { self[LedgerShowLoadingKey.self] = newValue }
+    }
+}
+
+struct LedgerDelayedSkeleton: View {
+    var layout: LedgerLoadingLayout
+    @Environment(\.ledgerShowLoading) private var showLoading
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if showLoading {
+                LedgerLoadingSkeleton(layout: layout)
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(.easeOut(duration: 0.2), value: showLoading)
+    }
+}
+
+struct LedgerDelayedLoading<Content: View>: View {
+    @ViewBuilder var content: Content
+    @State private var visible = false
+
+    var body: some View {
+        ZStack {
+            if visible {
+                content
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeOut(duration: 0.2), value: visible)
+        .task {
+            guard (try? await Task.sleep(for: LedgerLoadingDelay.threshold)) != nil, !Task.isCancelled else { return }
+            visible = true
+        }
+    }
+}
+
+private struct LedgerDelayedFlagModifier: ViewModifier {
+    let active: Bool
+    let delay: Duration
+    @Binding var shown: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: active) { _, isActive in
+                if !isActive { shown = false }
+            }
+            .task(id: active) {
+                guard active else { return }
+                shown = false
+                guard (try? await Task.sleep(for: delay)) != nil, !Task.isCancelled else { return }
+                shown = true
+            }
+    }
+}
+
+extension View {
+    func ledgerDelayedFlag(_ active: Bool, delay: Duration = LedgerLoadingDelay.threshold, into shown: Binding<Bool>) -> some View {
+        modifier(LedgerDelayedFlagModifier(active: active, delay: delay, shown: shown))
+    }
+}
+
+struct LedgerSaveToolbarButton: View {
+    let saving: Bool
+    let disabled: Bool
+    let action: () -> Void
+    @State private var showSpinner = false
+
+    var body: some View {
+        Group {
+            if saving && showSpinner {
+                ProgressView()
+            } else {
+                Button("Save", action: action)
+                    .fontWeight(.semibold)
+                    .disabled(disabled || saving)
+            }
+        }
+        .ledgerDelayedFlag(saving, into: $showSpinner)
+    }
+}
+
 enum LedgerLoadingLayout: Equatable {
     case income(includeControlBar: Bool)
     case balance(includeControlBar: Bool)
