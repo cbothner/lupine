@@ -23,6 +23,7 @@ struct ImportReviewView: View {
 
     let file: PendingImportFile
     let store: LedgerStore
+    let openFile: () -> Void
     let openFolder: () -> Void
     let onClose: () -> Void
 
@@ -31,7 +32,7 @@ struct ImportReviewView: View {
     @State private var result: LedgerImportExtractionResult?
     @State private var items: [ImportDraftItem] = []
     @State private var selectedImporterName: String?
-    @State private var destinationFile = "ledger.beancount"
+    @State private var destinationFile = ""
     @State private var filter: Filter = .all
     @State private var editingItem: ImportDraftItem?
     @State private var quickAccountTarget: QuickAccountTarget?
@@ -98,10 +99,12 @@ struct ImportReviewView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if store.state == .starting || store.state == .opening || (store.folder != nil && store.document == nil) {
+                if store.state == .starting || store.state == .opening || (store.hasSource && store.document == nil && store.folder != nil) {
                     waitingForLedgerView
-                } else if store.folder == nil || store.isSample {
+                } else if !store.hasSource || store.isSample {
                     noFolderView
+                } else if store.folder == nil {
+                    needsFolderAccessView
                 } else if loading {
                     extractingView
                 } else if let runError {
@@ -167,10 +170,10 @@ struct ImportReviewView: View {
 
     private var noFolderView: some View {
         VStack(spacing: 12) {
-            Text("No ledger folder selected")
+            Text("No ledger open")
                 .font(.headline)
-            Button(action: openFolder) {
-                Text("Open Ledger Folder")
+            Button(action: openFile) {
+                Text("Open Ledger File")
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -179,6 +182,44 @@ struct ImportReviewView: View {
             .buttonStyle(LedgerPress())
         }
         .padding(LedgerStyle.margin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var needsFolderAccessView: some View {
+        let folderURL = store.pendingFolderHint
+        let rawName = folderURL?.lastPathComponent ?? ""
+        let folderName = rawName.isEmpty ? "your ledger folder" : rawName
+        let trail = folderURL.map { LedgerFiles.displayTrail(for: $0) }
+        return VStack(spacing: 16) {
+            VStack(spacing: 6) {
+                Text("Allow access to “\(folderName)”")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                if let trail {
+                    Text(verbatim: trail)
+                        .font(.caption)
+                        .foregroundStyle(LedgerStyle.faint)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+                Text("Select this folder to run your Python importers.")
+                    .font(.footnote)
+                    .foregroundStyle(LedgerStyle.muted)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button(action: openFolder) {
+                Text("Select “\(folderName)”")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 44)
+                    .background(LedgerStyle.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(LedgerPress())
+        }
+        .padding(28)
+        .frame(maxWidth: 360)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -1040,6 +1081,7 @@ struct ImportReviewView: View {
 /// Lists statement files sitting inside the ledger's Fava `import_dirs` (e.g. `docs/`) in iCloud Drive.
 struct ImportDirPickerSheet: View {
     let folder: URL
+    var rootPath: String = LedgerFiles.defaultRootName
     let importDirs: [String]
     let onSelectFile: (PendingImportFile) -> Void
 
@@ -1129,10 +1171,11 @@ struct ImportDirPickerSheet: View {
         .tint(LedgerStyle.accent)
         .task {
             let dirFolder = folder
+            let root = rootPath
             let dirs = importDirs
             do {
                 files = try await Task.detached(priority: .userInitiated) {
-                    try LedgerFiles.listImportDirFiles(folder: dirFolder, importDirs: dirs)
+                    try LedgerFiles.listImportDirFiles(folder: dirFolder, importDirs: dirs, rootPath: root)
                 }.value
                 loading = false
             } catch {

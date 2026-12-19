@@ -297,7 +297,7 @@ enum LedgerImportEngine {
         runtimeOverrideURL: URL? = nil
     ) throws -> LedgerImportExtractionResult {
         let configPath = resolveConfigPath(for: document, in: folder)
-        let workspace = try LedgerFiles.stageImportWorkspace(folder: folder, configRelativePath: configPath)
+        let workspace = try LedgerFiles.stageImportWorkspace(folder: folder, configRelativePath: configPath, rootPath: document.root)
         defer { workspace.cleanup() }
 
         let response = try LedgerPythonRuntime.run(

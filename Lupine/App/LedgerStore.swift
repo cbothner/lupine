@@ -5,7 +5,7 @@ import OSLog
 @MainActor @Observable
 final class LedgerStore {
     enum State: Equatable {
-        case starting, empty, opening, failed(String), ready, stale(String)
+        case starting, empty, opening, needsFolderAccess(LedgerFolderRequest), failed(String), ready, stale(String)
     }
 
     private(set) var document: LedgerDocument?
@@ -13,32 +13,40 @@ final class LedgerStore {
     private(set) var sourceID = 0
     private(set) var state: State = .starting
     private(set) var isBusy = false
-    private(set) var folder: URL?
+    private(set) var location: LedgerFiles.Location?
+    private(set) var storageKey: String?
+    private(set) var pendingFile: URL?
+    private(set) var pendingFolderRequest: LedgerFolderRequest?
+    var folder: URL? { location?.folder }
+    var rootFile: URL? { location?.rootFileURL }
+    var rootPath: String? { location?.rootPath }
+    var hasSource: Bool { location != nil }
+    var pendingFolderHint: URL? { pendingFolderRequest?.folder ?? (pendingFile ?? rootFile)?.deletingLastPathComponent() }
     var errorMessage: String?
     var isSample: Bool { document != nil && selected == nil }
     var canWrite: Bool { state == .ready && document != nil && !isBusy }
 
     // Injected operations also let tests suspend a read without timing assumptions or real bookmarks.
     struct Operations: Sendable {
-        var resolve: @Sendable (Data) throws -> (folder: URL, stale: Bool) = { try LedgerFiles.resolve($0) }
+        var resolve: @Sendable (Data) throws -> (url: URL, stale: Bool) = { try LedgerFiles.resolve($0) }
         var bookmark: @Sendable (URL) throws -> Data = { try LedgerFiles.bookmark(for: $0) }
-        var load: @Sendable (URL, LedgerFiles.Snapshot?) throws -> LedgerFiles.Snapshot = {
-            try LedgerFiles.loadComplete(folder: $0, previous: $1)
+        var load: @Sendable (LedgerFiles.Location, LedgerFiles.Snapshot?) throws -> LedgerFiles.Snapshot = {
+            try LedgerFiles.loadComplete(at: $0, previous: $1)
         }
         fileprivate var usesDefaultSave = true
-        var save: @Sendable (LedgerFiles.Change, URL, LedgerDocument) throws -> LedgerFiles.Snapshot = {
-            try LedgerFiles.saveComplete($0, in: $1, document: $2)
+        var save: @Sendable (LedgerFiles.Change, LedgerFiles.Location, LedgerDocument) throws -> LedgerFiles.Snapshot = {
+            try LedgerFiles.saveComplete($0, at: $1, document: $2)
         } {
             didSet { usesDefaultSave = false }
         }
         var sample: @Sendable () -> Data = { SampleLedger.text(today: LedgerDates.calendar.startOfDay(for: .now)) }
 
-        func performSave(_ change: LedgerFiles.Change, in folder: URL, document: LedgerDocument,
+        func performSave(_ change: LedgerFiles.Change, at location: LedgerFiles.Location, document: LedgerDocument,
                          previous: LedgerFiles.Snapshot?) throws -> LedgerFiles.Snapshot {
             if usesDefaultSave {
-                return try LedgerFiles.saveComplete(change, in: folder, document: document, previous: previous)
+                return try LedgerFiles.saveComplete(change, at: location, document: document, previous: previous)
             }
-            return try save(change, folder, document)
+            return try save(change, location, document)
         }
     }
 
@@ -46,10 +54,12 @@ final class LedgerStore {
     @ObservationIgnored private let operations: Operations
     @ObservationIgnored private var sample: Data?
     @ObservationIgnored private var snapshot: LedgerFiles.Snapshot?
-    @ObservationIgnored private var selected: URL?
+    @ObservationIgnored private var selected: LedgerFiles.Location?
     @ObservationIgnored private var rememberSelection = false
     @ObservationIgnored private var started = false
-    private static let bookmarkKey = "lupine.folder-bookmark"
+    private static let folderBookmarkKey = "lupine.folder-bookmark"
+    private static let fileBookmarkKey = "lupine.file-bookmark"
+    private static let rootPathKey = "lupine.root-path"
 
     init() {
         defaults = .standard
@@ -69,15 +79,19 @@ final class LedgerStore {
 
     func retry() async {
         guard !isBusy else { return }
-        if let selected { await connect(selected, remember: rememberSelection) }
+        if let selected { await connectLocation(selected, remember: rememberSelection) }
         else { await restoreBookmark() }
     }
 
     private func restoreBookmark() async {
-        guard let bookmark = defaults.data(forKey: Self.bookmarkKey) else {
+        let folderBookmark = defaults.data(forKey: Self.folderBookmarkKey)
+        let fileBookmark = folderBookmark == nil ? defaults.data(forKey: Self.fileBookmarkKey) : nil
+        guard let bookmark = folderBookmark ?? fileBookmark else {
             state = .empty
             return
         }
+        let isFolder = folderBookmark != nil
+        let savedRootPath = defaults.string(forKey: Self.rootPathKey) ?? LedgerFiles.defaultRootName
         isBusy = true
         state = .opening
         errorMessage = nil
@@ -85,30 +99,73 @@ final class LedgerStore {
         do {
             let resolve = operations.resolve
             let saved = try await Task.detached(priority: .userInitiated) { try resolve(bookmark) }.value
-            await open(saved.folder, remember: saved.stale)
+            let target: LedgerFiles.Location = isFolder ? .folder(saved.url, rootPath: savedRootPath) : .file(saved.url)
+            await open(target, remember: saved.stale)
         } catch {
             fail(error)
         }
     }
 
-    func connect(_ selected: URL, remember: Bool = true) async {
+    func connect(_ selected: URL, rootPath: String = LedgerFiles.defaultRootName, remember: Bool = true) async {
+        await connectLocation(.folder(selected, rootPath: rootPath), remember: remember)
+    }
+
+    func connectFile(_ file: URL, remember: Bool = true) async {
+        guard !isBusy else { return }
+        if case .folder(let currentFolder, _) = location,
+           let rel = LedgerFiles.relativePath(of: file, inside: currentFolder) {
+            await connectLocation(.folder(currentFolder, rootPath: rel), remember: remember)
+            return
+        }
+        await connectLocation(.file(file), remember: remember)
+    }
+
+    func grantFolder(_ folder: URL, remember: Bool = true) async {
+        guard !isBusy else { return }
+        guard let targetFile = pendingFile ?? rootFile else {
+            await connect(folder, remember: remember)
+            return
+        }
+        guard let rel = LedgerFiles.relativePath(of: targetFile, inside: folder) else {
+            let previous = pendingFolderRequest
+            let targetFolder = previous?.folder ?? targetFile.deletingLastPathComponent()
+            let request = LedgerFolderRequest(
+                file: targetFile,
+                folder: targetFolder,
+                includes: previous?.includes ?? [],
+                includeCount: previous?.includeCount ?? 0,
+                issue: "You selected “\(folder.lastPathComponent)”, which doesn’t contain “\(targetFile.lastPathComponent)”."
+            )
+            pendingFile = targetFile
+            pendingFolderRequest = request
+            errorMessage = nil
+            state = .needsFolderAccess(request)
+            return
+        }
+        await connectLocation(.folder(folder, rootPath: rel), remember: remember, pendingGrantFor: targetFile)
+    }
+
+    private func connectLocation(_ target: LedgerFiles.Location, remember: Bool, pendingGrantFor: URL? = nil) async {
         guard !isBusy else { return }
         started = true
         isBusy = true
         defer { isBusy = false }
-        await open(selected, remember: remember)
+        await open(target, remember: remember, pendingGrantFor: pendingGrantFor)
     }
 
     // Every operation owns the busy guard until its detached work completes. Cancellation of a
     // SwiftUI caller does not cancel the underlying read/write or strand the store in .opening.
-    private func open(_ url: URL, remember: Bool) async {
-        if selected?.standardizedFileURL != url.standardizedFileURL {
+    private func open(_ target: LedgerFiles.Location, remember: Bool, pendingGrantFor: URL? = nil) async {
+        if selected?.storageKey != target.storageKey {
             clearSource()
         }
         // Foundation's security scope belongs to the original URL, not its normalized copy.
-        // A new picker grant for the same folder must replace the old grant too.
-        selected = url
-        if folder != nil { folder = url }
+        // A new picker grant for the same folder or file must replace the old grant too.
+        selected = target
+        if location != nil {
+            location = target
+            storageKey = target.storageKey
+        }
         rememberSelection = rememberSelection || remember
         let shouldRemember = rememberSelection
         state = .opening
@@ -117,27 +174,72 @@ final class LedgerStore {
         let operations = operations
         do {
             let (loaded, bookmark) = try await Task.detached(priority: .userInitiated) {
-                let loaded = try operations.load(url, previous)
-                return (loaded, shouldRemember ? try? operations.bookmark(url) : nil)
+                let loaded = try operations.load(target, previous)
+                return (loaded, shouldRemember ? try? operations.bookmark(target.accessURL) : nil)
             }.value
             if snapshot?.fingerprint != loaded.fingerprint { publish(loaded.document) }
             snapshot = loaded
-            folder = url
+            location = target
+            storageKey = target.storageKey
+            pendingFile = nil
+            pendingFolderRequest = nil
             state = .ready
             if shouldRemember {
                 if let bookmark {
-                    defaults.set(bookmark, forKey: Self.bookmarkKey)
+                    switch target {
+                    case .folder(_, let rootPath):
+                        defaults.set(bookmark, forKey: Self.folderBookmarkKey)
+                        defaults.set(rootPath, forKey: Self.rootPathKey)
+                        defaults.removeObject(forKey: Self.fileBookmarkKey)
+                    case .file:
+                        defaults.set(bookmark, forKey: Self.fileBookmarkKey)
+                        defaults.removeObject(forKey: Self.folderBookmarkKey)
+                        defaults.removeObject(forKey: Self.rootPathKey)
+                    }
                     rememberSelection = false
-                } else { errorMessage = "The ledger is open, but folder access could not be remembered." }
+                } else {
+                    errorMessage = target.hasFolderAccess
+                        ? "The ledger is open, but folder access could not be remembered."
+                        : "The ledger is open, but file access could not be remembered."
+                }
             }
+        } catch let needsFolder as LedgerNeedsFolderAccessError {
+            pendingFile = needsFolder.file
+            pendingFolderRequest = needsFolder.request
+            state = .needsFolderAccess(needsFolder.request)
+        } catch let access as LedgerAccessError where access.isOutsideFolder && pendingGrantFor != nil {
+            let file = pendingGrantFor!
+            let previous = pendingFolderRequest
+            let targetFolder: URL
+            if let pattern = access.outsidePattern, let dir = access.outsideBaseDirectory {
+                targetFolder = LedgerFiles.requiredFolder(covering: target.baseURL, file: file, pattern: pattern, baseDirectory: dir)
+            } else {
+                targetFolder = previous?.folder ?? file.deletingLastPathComponent()
+            }
+            let detail: String
+            if let pattern = access.outsidePattern {
+                detail = "“\(target.baseURL.lastPathComponent)” doesn’t include “\(pattern)”."
+            } else {
+                detail = "“\(target.baseURL.lastPathComponent)” doesn’t cover all included files."
+            }
+            let request = LedgerFolderRequest(
+                file: file,
+                folder: targetFolder,
+                includes: previous?.includes ?? [],
+                includeCount: previous?.includeCount ?? 0,
+                issue: detail
+            )
+            pendingFile = file
+            pendingFolderRequest = request
+            state = .needsFolderAccess(request)
         } catch {
             fail(error)
         }
     }
 
     func refresh() async {
-        guard let folder, !isBusy else { return }
-        await connect(folder, remember: false)
+        guard let location, !isBusy else { return }
+        await connectLocation(location, remember: false)
     }
 
     func exploreSample() async {
@@ -161,7 +263,9 @@ final class LedgerStore {
     func disconnect() {
         guard !isBusy else { return }
         started = true
-        defaults.removeObject(forKey: Self.bookmarkKey)
+        defaults.removeObject(forKey: Self.folderBookmarkKey)
+        defaults.removeObject(forKey: Self.fileBookmarkKey)
+        defaults.removeObject(forKey: Self.rootPathKey)
         clearSource()
         errorMessage = nil
         state = .empty
@@ -170,7 +274,10 @@ final class LedgerStore {
     private func clearSource() {
         sourceID += 1
         if document != nil { document = nil; revision += 1 }
-        folder = nil
+        location = nil
+        storageKey = nil
+        pendingFile = nil
+        pendingFolderRequest = nil
         selected = nil
         snapshot = nil
         sample = nil
@@ -195,7 +302,7 @@ final class LedgerStore {
         errorMessage = nil
         defer { isBusy = false }
         do {
-            if let folder {
+            if let location {
                 let effectiveChange: LedgerFiles.Change
                 if case .editBudget(let edit, nil) = change {
                     effectiveChange = .editBudget(edit, expectedHash: snapshot?.fingerprint[edit.path])
@@ -205,7 +312,7 @@ final class LedgerStore {
                 let operations = operations
                 let previous = snapshot
                 let loaded = try await Task.detached(priority: .userInitiated) {
-                    try operations.performSave(effectiveChange, in: folder, document: before, previous: previous)
+                    try operations.performSave(effectiveChange, at: location, document: before, previous: previous)
                 }.value
                 snapshot = loaded
                 publish(loaded.document)
@@ -216,6 +323,11 @@ final class LedgerStore {
                 self.sample = bytes
                 publish(loaded)
             }
+        } catch let needsFolder as LedgerNeedsFolderAccessError {
+            pendingFile = needsFolder.file
+            pendingFolderRequest = needsFolder.request
+            state = .needsFolderAccess(needsFolder.request)
+            throw needsFolder
         } catch {
             if error is LedgerAccessError { fail(error) }
             throw error
@@ -230,7 +342,7 @@ final class LedgerStore {
             if Task.isCancelled { return false }
         }
         guard sourceID == expectedSourceID, !isBusy, state == .ready, !isSample,
-              let folder, let before = document else {
+              let location, let before = document else {
             LedgerPriceUpdater.logger.warning("Skipped silent price write: store not ready or source changed")
             return false
         }
@@ -240,7 +352,7 @@ final class LedgerStore {
         do {
             LedgerPriceUpdater.logger.notice("Appending \(lines.count) price lines to \(path, privacy: .public)")
             let loaded = try await Task.detached(priority: .utility) {
-                try operations.performSave(.appendPrices(path: path, lines: lines), in: folder, document: before, previous: beforeSnapshot)
+                try operations.performSave(.appendPrices(path: path, lines: lines), at: location, document: before, previous: beforeSnapshot)
             }.value
             guard sourceID == expectedSourceID else { return false }
             let changed = snapshot?.fingerprint != loaded.fingerprint

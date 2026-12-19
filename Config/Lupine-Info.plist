@@ -52,5 +52,26 @@
 	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Beancount Ledger</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.beancount.ledger</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>beancount</string>
+					<string>bean</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 </dict>
 </plist>

@@ -54,16 +54,28 @@ enum LedgerPriceUpdater {
 
     // MARK: - Daily gate
 
+    static func dailyKey(for storageKey: String) -> String {
+        "lupine.price-update.v2:" + storageKey
+    }
+
     static func dailyKey(for folder: URL) -> String {
-        "lupine.price-update.v2:" + folder.standardizedFileURL.path
+        dailyKey(for: folder.standardizedFileURL.path)
+    }
+
+    static func shouldRun(for storageKey: String, today: Date, defaults: UserDefaults = .standard) -> Bool {
+        defaults.string(forKey: dailyKey(for: storageKey)) != LedgerDates.iso(today)
     }
 
     static func shouldRun(for folder: URL, today: Date, defaults: UserDefaults = .standard) -> Bool {
-        defaults.string(forKey: dailyKey(for: folder)) != LedgerDates.iso(today)
+        shouldRun(for: folder.standardizedFileURL.path, today: today, defaults: defaults)
+    }
+
+    static func markRan(for storageKey: String, today: Date, defaults: UserDefaults = .standard) {
+        defaults.set(LedgerDates.iso(today), forKey: dailyKey(for: storageKey))
     }
 
     static func markRan(for folder: URL, today: Date, defaults: UserDefaults = .standard) {
-        defaults.set(LedgerDates.iso(today), forKey: dailyKey(for: folder))
+        markRan(for: folder.standardizedFileURL.path, today: today, defaults: defaults)
     }
 
     // MARK: - Planning

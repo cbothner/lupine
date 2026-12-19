@@ -253,6 +253,8 @@ struct LedgerStatusPanel: View {
     let store: LedgerStore
     var busy = false
     var retry = false
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -261,13 +263,15 @@ struct LedgerStatusPanel: View {
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 8) {
                     label
-                    if retry { retryButton }
+                    if let actionTitle, let action { actionButton(title: actionTitle, action: action) }
+                    else if retry { retryButton }
                 }
             } else {
                 HStack(alignment: .center, spacing: 10) {
                     label
                     Spacer(minLength: 4)
-                    if retry { retryButton }
+                    if let actionTitle, let action { actionButton(title: actionTitle, action: action) }
+                    else if retry { retryButton }
                 }
             }
         }
@@ -319,8 +323,12 @@ struct LedgerStatusPanel: View {
     }
 
     private var retryButton: some View {
-        Button { Task { await store.retry() } } label: {
-            Text("Retry")
+        actionButton(title: "Retry") { Task { await store.retry() } }
+    }
+
+    private func actionButton(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(LedgerStyle.accent)
                 .padding(.horizontal, 11)

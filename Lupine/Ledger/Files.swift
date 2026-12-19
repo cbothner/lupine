@@ -12,11 +12,274 @@ struct LedgerFileError: LocalizedError, Sendable {
 /// File access failures are distinct from invalid drafts and optimistic-write conflicts.
 struct LedgerAccessError: LocalizedError, Sendable {
     let message: String
+    let isPermissionDenied: Bool
+    let isOutsideFolder: Bool
+    let outsidePattern: String?
+    let outsideBaseDirectory: URL?
     var errorDescription: String? { message }
-    init(_ error: Error) { message = error.localizedDescription }
+
+    init(_ error: Error) {
+        message = error.localizedDescription
+        if let access = error as? LedgerAccessError {
+            isPermissionDenied = access.isPermissionDenied
+            isOutsideFolder = access.isOutsideFolder
+            outsidePattern = access.outsidePattern
+            outsideBaseDirectory = access.outsideBaseDirectory
+        } else if let outside = error as? LedgerOutsideFolderError {
+            isPermissionDenied = false
+            isOutsideFolder = true
+            outsidePattern = outside.pattern
+            outsideBaseDirectory = outside.baseDirectory
+        } else {
+            isPermissionDenied = LedgerFiles.isPermissionError(error)
+            isOutsideFolder = false
+            outsidePattern = nil
+            outsideBaseDirectory = nil
+        }
+    }
+}
+
+struct LedgerOutsideFolderError: LocalizedError, Sendable {
+    let message: String
+    let pattern: String?
+    let baseDirectory: URL?
+    var errorDescription: String? { message }
+
+    init(_ message: String, pattern: String? = nil, baseDirectory: URL? = nil) {
+        self.message = message
+        self.pattern = pattern
+        self.baseDirectory = baseDirectory
+    }
+}
+
+struct LedgerFolderRequest: Equatable, Sendable {
+    let file: URL
+    let folder: URL
+    let includes: [String]
+    let includeCount: Int
+    let issue: String?
+    let fileName: String
+    let folderName: String
+    let primaryRelativePath: String
+    let locationTrail: String
+
+    init(file: URL, folder: URL, includes: [String] = [], includeCount: Int? = nil, issue: String? = nil) {
+        self.file = file
+        self.folder = folder
+        self.includes = Array(includes.prefix(3))
+        self.includeCount = includeCount ?? includes.count
+        self.issue = issue
+        let fName = file.lastPathComponent
+        let dName = folder.lastPathComponent
+        self.fileName = fName
+        self.folderName = dName.isEmpty ? folder.path : dName
+        self.primaryRelativePath = LedgerFiles.relativePath(of: file, inside: folder) ?? fName
+        self.locationTrail = LedgerFiles.displayTrail(for: folder)
+    }
+}
+
+struct LedgerNeedsFolderAccessError: LocalizedError, Sendable {
+    let request: LedgerFolderRequest
+    var file: URL { request.file }
+    let message: String
+    var errorDescription: String? { message }
+
+    init(file: URL, folder: URL? = nil, includes: [String] = [], includeCount: Int? = nil, issue: String? = nil, message: String? = nil) {
+        let targetFolder = folder ?? LedgerFiles.requiredFolder(for: file, includePatterns: includes)
+        let req = LedgerFolderRequest(file: file, folder: targetFolder, includes: includes, includeCount: includeCount, issue: issue)
+        self.request = req
+        self.message = message ?? "Select the “\(req.folderName)” folder so Lupine can read “\(req.fileName)” and its included files."
+    }
+
+    init(request: LedgerFolderRequest, message: String? = nil) {
+        self.request = request
+        self.message = message ?? "Select the “\(request.folderName)” folder so Lupine can read “\(request.fileName)” and its included files."
+    }
 }
 
 enum LedgerFiles {
+    static let defaultRootName = "ledger.beancount"
+
+    /// Identifies either a bookmarked folder + relative root path, or a single bookmarked file.
+    enum Location: Equatable, Sendable {
+        case folder(URL, rootPath: String)
+        case file(URL)
+
+        var folder: URL? {
+            if case .folder(let url, _) = self { return url }
+            return nil
+        }
+
+        var file: URL? {
+            if case .file(let url) = self { return url }
+            return nil
+        }
+
+        var hasFolderAccess: Bool {
+            if case .folder = self { return true }
+            return false
+        }
+
+        var accessURL: URL {
+            switch self {
+            case .folder(let url, _): url
+            case .file(let url): url
+            }
+        }
+
+        var baseURL: URL {
+            switch self {
+            case .folder(let url, _): url
+            case .file(let url): url.deletingLastPathComponent()
+            }
+        }
+
+        var rootPath: String {
+            switch self {
+            case .folder(_, let path):
+                let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? LedgerFiles.defaultRootName : trimmed
+            case .file(let url):
+                return url.lastPathComponent
+            }
+        }
+
+        var rootFileURL: URL {
+            switch self {
+            case .folder(let url, let path):
+                url.appendingPathComponent(path, isDirectory: false)
+            case .file(let url):
+                url
+            }
+        }
+
+        /// Stable identity for per-ledger preferences and switching detection.
+        var storageKey: String {
+            rootFileURL.standardizedFileURL.resolvingSymlinksInPath().path
+        }
+    }
+
+    static func relativePath(of file: URL, inside folder: URL) -> String? {
+        withAccess(to: folder) {
+            withAccess(to: file) {
+                let root = folder.standardizedFileURL.resolvingSymlinksInPath().path
+                let path = file.standardizedFileURL.resolvingSymlinksInPath().path
+                let prefix = root.hasSuffix("/") ? root : root + "/"
+                guard path.hasPrefix(prefix) else { return nil }
+                let rel = String(path.dropFirst(prefix.count))
+                return rel.isEmpty ? nil : rel
+            }
+        }
+    }
+
+    /// Computes the lowest common folder covering `file` and every `include` pattern inside it.
+    static func requiredFolder(for file: URL, includePatterns: [String]) -> URL {
+        let fileDir = file.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        var ancestor = fileDir
+        for rawPattern in includePatterns {
+            let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pattern.isEmpty else { continue }
+            guard let targetDir = includeBaseDirectory(for: pattern, relativeTo: fileDir) else { continue }
+            ancestor = commonAncestor(of: ancestor, and: targetDir, fallback: fileDir)
+        }
+        return ancestor
+    }
+
+    /// Expands `currentFolder` upward to also cover an escaping include pattern.
+    static func requiredFolder(covering currentFolder: URL, file: URL, pattern: String, baseDirectory: URL) -> URL {
+        let fileDir = file.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        var ancestor = commonAncestor(
+            of: currentFolder.standardizedFileURL.resolvingSymlinksInPath(),
+            and: fileDir,
+            fallback: fileDir
+        )
+        if let targetDir = includeBaseDirectory(for: pattern, relativeTo: baseDirectory.standardizedFileURL.resolvingSymlinksInPath()) {
+            ancestor = commonAncestor(of: ancestor, and: targetDir, fallback: ancestor)
+        }
+        return ancestor
+    }
+
+    private static func includeBaseDirectory(for pattern: String, relativeTo directory: URL) -> URL? {
+        let absolute: String
+        if pattern.hasPrefix("/") { absolute = pattern }
+        else if pattern.hasPrefix("~") { absolute = (pattern as NSString).expandingTildeInPath }
+        else { absolute = directory.path + "/" + pattern }
+        let rawParts = absolute.split(separator: "/").map(String.init)
+        var resolved: [String] = []
+        let lastIndex = rawParts.count - 1
+        for (index, part) in rawParts.enumerated() {
+            if part == "." || part.isEmpty { continue }
+            if part == ".." {
+                if !resolved.isEmpty { resolved.removeLast() }
+                continue
+            }
+            if part.contains(where: { "*?[".contains($0) }) {
+                break
+            }
+            if index == lastIndex {
+                break
+            }
+            resolved.append(part)
+        }
+        guard !resolved.isEmpty else { return nil }
+        return URL(fileURLWithPath: "/" + resolved.joined(separator: "/"), isDirectory: true).standardizedFileURL
+    }
+
+    private static func commonAncestor(of lhs: URL, and rhs: URL, fallback: URL) -> URL {
+        let a = lhs.standardizedFileURL.path.split(separator: "/").map(String.init)
+        let b = rhs.standardizedFileURL.path.split(separator: "/").map(String.init)
+        var shared: [String] = []
+        for (x, y) in zip(a, b) {
+            if x == y { shared.append(x) } else { break }
+        }
+        // Avoid collapsing to filesystem root on malformed ../../../ paths.
+        guard !shared.isEmpty else { return fallback }
+        return URL(fileURLWithPath: "/" + shared.joined(separator: "/"), isDirectory: true).standardizedFileURL
+    }
+
+    /// Formats a user-facing folder trail (e.g. `iCloud Drive › Finances`).
+    static func displayTrail(for url: URL) -> String {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        var segments: [String]
+        let cloudMarker = "/Mobile Documents/com~apple~CloudDocs"
+        if let range = path.range(of: cloudMarker) {
+            let tail = String(path[range.upperBound...]).split(separator: "/").map(String.init)
+            segments = ["iCloud Drive"] + tail
+        } else if let docsRange = path.range(of: #"/Containers/Data/Application/[^/]+/Documents(?:/|$)"#, options: .regularExpression) {
+            let tail = String(path[docsRange.upperBound...]).split(separator: "/").map(String.init)
+            segments = ["On My iPhone"] + tail
+        } else if let fpRange = path.range(of: "/File Provider Storage/") {
+            segments = String(path[fpRange.upperBound...]).split(separator: "/").map(String.init)
+        } else {
+            let parts = path.split(separator: "/").map(String.init)
+            segments = Array(parts.suffix(2))
+        }
+        if segments.isEmpty { return url.lastPathComponent.isEmpty ? path : url.lastPathComponent }
+        if segments.count > 4 {
+            segments = [segments[0], "…", segments[segments.count - 2], segments[segments.count - 1]]
+        }
+        return segments.joined(separator: " › ")
+    }
+
+    static func isPermissionError(_ error: Error) -> Bool {
+        if let access = error as? LedgerAccessError {
+            return access.isPermissionDenied
+        }
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let ns = current, depth < 8 {
+            if ns.domain == NSCocoaErrorDomain && (ns.code == NSFileReadNoPermissionError || ns.code == NSFileWriteNoPermissionError) {
+                return true
+            }
+            if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EPERM) || ns.code == Int(EACCES)) {
+                return true
+            }
+            current = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
     fileprivate struct CachedFile: Sendable {
         let hash: Data
         let result: LedgerParseResult
@@ -56,15 +319,24 @@ enum LedgerFiles {
         var id: String { relativePath }
     }
 
-    static func load(folder: URL) throws -> LedgerDocument {
-        try withAccess(to: folder) { try loadDocument(in: folder).document }
+    static func load(folder: URL, rootPath: String = defaultRootName) throws -> LedgerDocument {
+        try load(at: .folder(folder, rootPath: rootPath))
+    }
+
+    static func load(at location: Location) throws -> LedgerDocument {
+        try withAccess(to: location.accessURL) { try loadDocument(at: location).document }
     }
 
     /// The app must not replace a complete ledger with a partial include tree.
     /// Legacy callers keep the notice-producing reader above.
-    static func loadComplete(folder: URL, previous: Snapshot? = nil) throws -> Snapshot {
-        try withAccess(to: folder) {
-            do { return try loadDocument(in: folder, requireComplete: true, previous: previous) }
+    static func loadComplete(folder: URL, rootPath: String = defaultRootName, previous: Snapshot? = nil) throws -> Snapshot {
+        try loadComplete(at: .folder(folder, rootPath: rootPath), previous: previous)
+    }
+
+    static func loadComplete(at location: Location, previous: Snapshot? = nil) throws -> Snapshot {
+        try withAccess(to: location.accessURL) {
+            do { return try loadDocument(at: location, requireComplete: true, previous: previous) }
+            catch let needsFolder as LedgerNeedsFolderAccessError { throw needsFolder }
             catch { throw LedgerAccessError(error) }
         }
     }
@@ -79,43 +351,55 @@ enum LedgerFiles {
         }
     }
 
-    static func resolve(_ bookmark: Data) throws -> (folder: URL, stale: Bool) {
+    static func resolve(_ bookmark: Data) throws -> (url: URL, stale: Bool) {
         var stale = false
         #if os(macOS)
         let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI]
         #else
         let options: URL.BookmarkResolutionOptions = .withoutUI
         #endif
-        let folder = try URL(resolvingBookmarkData: bookmark, options: options, relativeTo: nil, bookmarkDataIsStale: &stale)
-        return (folder, stale)
+        let url = try URL(resolvingBookmarkData: bookmark, options: options, relativeTo: nil, bookmarkDataIsStale: &stale)
+        return (url, stale)
     }
 
     @discardableResult
     static func save(_ change: Change, in folder: URL, document: LedgerDocument) throws -> LedgerDocument {
-        try saveSnapshot(change, in: folder, document: document, requireComplete: false).document
+        try saveSnapshot(change, at: .folder(folder, rootPath: document.root), document: document, requireComplete: false).document
     }
 
     static func saveComplete(_ change: Change, in folder: URL, document: LedgerDocument, previous: Snapshot? = nil) throws -> Snapshot {
-        try saveSnapshot(change, in: folder, document: document, requireComplete: true, previous: previous)
+        try saveComplete(change, at: .folder(folder, rootPath: document.root), document: document, previous: previous)
     }
 
-    private static func saveSnapshot(_ change: Change, in folder: URL, document: LedgerDocument,
+    static func saveComplete(_ change: Change, at location: Location, document: LedgerDocument, previous: Snapshot? = nil) throws -> Snapshot {
+        try saveSnapshot(change, at: location, document: document, requireComplete: true, previous: previous)
+    }
+
+    private static func targetURL(for path: String, at location: Location) -> URL {
+        if case .file(let fileURL) = location, path == location.rootPath {
+            return fileURL
+        }
+        return location.baseURL.appendingPathComponent(path, isDirectory: false)
+    }
+
+    private static func saveSnapshot(_ change: Change, at location: Location, document: LedgerDocument,
                                      requireComplete: Bool, previous: Snapshot? = nil) throws -> Snapshot {
-        try withAccess(to: folder) {
+        let folder = location.baseURL
+        return try withAccess(to: location.accessURL) {
             if case .editBudget(let edit, let expectedHash) = change {
-                return try saveBudget(edit, expectedHash: expectedHash, in: folder, document: document, requireComplete: requireComplete, previous: previous)
+                return try saveBudget(edit, expectedHash: expectedHash, at: location, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .appendPrices(let path, let lines) = change {
-                return try savePrices(path: path, lines: lines, in: folder, document: document, requireComplete: requireComplete, previous: previous)
+                return try savePrices(path: path, lines: lines, at: location, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .appendEntries(let path, let entries) = change {
-                return try saveAppendedEntries(path: path, entries: entries, in: folder, document: document, requireComplete: requireComplete, previous: previous)
+                return try saveAppendedEntries(path: path, entries: entries, at: location, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .appendBalance(let path, let text) = change {
-                return try saveBalanceAssertion(path: path, text: text, in: folder, document: document, requireComplete: requireComplete, previous: previous)
+                return try saveBalanceAssertion(path: path, text: text, at: location, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .delete(let source) = change {
-                return try deleteTransaction(source: source, in: folder, document: document, requireComplete: requireComplete, previous: previous)
+                return try deleteTransaction(source: source, at: location, document: document, requireComplete: requireComplete, previous: previous)
             }
             let path: String
             let text: String
@@ -126,7 +410,7 @@ enum LedgerFiles {
             case .delete, .editBudget, .appendPrices, .appendEntries, .appendBalance: preconditionFailure("Handled above")
             }
             guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
-            let target = folder.appendingPathComponent(path, isDirectory: false)
+            let target = targetURL(for: path, at: location)
             guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
             let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
             let entry = Data(normalized.utf8)
@@ -159,7 +443,7 @@ enum LedgerFiles {
             }
             // Book the candidate against the live ledger, not an isolated entry: omitted amounts
             // and lot reductions depend on the surrounding source files.
-            let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
+            let loaded = try loadDocument(at: location, override: (path, output), requireComplete: requireComplete, previous: previous)
             let candidate = loaded.document
             if let issue = candidate.notices.first(where: { $0.path == path && $0.line == line }) {
                 throw LedgerFileError(issue.message.replacingOccurrences(of: "; transaction omitted", with: ""))
@@ -194,29 +478,31 @@ enum LedgerFiles {
         return modified
     }
 
-    private static func deleteTransaction(source: LedgerSource, in folder: URL,
+    private static func deleteTransaction(source: LedgerSource, at location: Location,
                                           document: LedgerDocument, requireComplete: Bool,
                                           previous: Snapshot? = nil) throws -> Snapshot {
+        let folder = location.baseURL
         let path = source.path
         guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
-        let target = folder.appendingPathComponent(path, isDirectory: false)
+        let target = targetURL(for: path, at: location)
         guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
         let snapshot = try read(target)
         let output = try removingSourceRange(source, from: snapshot)
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
+        let loaded = try loadDocument(at: location, override: (path, output), requireComplete: requireComplete, previous: previous)
         try rejectNewNotices(before: document, after: loaded.document)
         try writeVerified(output, matching: snapshot, to: target, inside: folder)
         return loaded
     }
 
-    private static func saveAppendedEntries(path: String, entries: [String], in folder: URL,
+    private static func saveAppendedEntries(path: String, entries: [String], at location: Location,
                                             document: LedgerDocument, requireComplete: Bool,
                                             previous: Snapshot? = nil) throws -> Snapshot {
+        let folder = location.baseURL
         guard !entries.isEmpty else {
-            return try loadDocument(in: folder, requireComplete: requireComplete, previous: previous)
+            return try loadDocument(at: location, requireComplete: requireComplete, previous: previous)
         }
         guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
-        let target = folder.appendingPathComponent(path, isDirectory: false)
+        let target = targetURL(for: path, at: location)
         guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
 
         var normalizedEntries: [String] = []
@@ -247,7 +533,7 @@ enum LedgerFiles {
         var output = snapshot
         output.append(contentsOf: (separator + joined + newline).utf8)
 
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
+        let loaded = try loadDocument(at: location, override: (path, output), requireComplete: requireComplete, previous: previous)
         let candidate = loaded.document
         if let issue = candidate.notices.first(where: { $0.path == path && $0.line >= startLine }) {
             throw LedgerFileError(issue.message.replacingOccurrences(of: "; transaction omitted", with: ""))
@@ -261,11 +547,12 @@ enum LedgerFiles {
         return loaded
     }
 
-    private static func saveBalanceAssertion(path: String, text: String, in folder: URL,
+    private static func saveBalanceAssertion(path: String, text: String, at location: Location,
                                              document: LedgerDocument, requireComplete: Bool,
                                              previous: Snapshot? = nil) throws -> Snapshot {
+        let folder = location.baseURL
         guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
-        let target = folder.appendingPathComponent(path, isDirectory: false)
+        let target = targetURL(for: path, at: location)
         guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
         guard !normalized.isEmpty, !normalized.contains("\n"), !normalized.contains("\0") else {
@@ -283,7 +570,7 @@ enum LedgerFiles {
         output.append(contentsOf: (separator + normalized + newline).utf8)
         let line = snapshot.reduce(1) { $0 + ($1 == 10 ? 1 : 0) } + separator.filter(\.isNewline).count
 
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
+        let loaded = try loadDocument(at: location, override: (path, output), requireComplete: requireComplete, previous: previous)
         let candidate = loaded.document
         guard let assertion = candidate.balanceAssertions.first(where: { $0.path == path && $0.line == line }) else {
             if let issue = candidate.notices.first(where: { $0.path == path && $0.line == line }) {
@@ -302,7 +589,7 @@ enum LedgerFiles {
         return loaded
     }
 
-    private static func savePrices(path: String, lines: [String], in folder: URL,
+    private static func savePrices(path: String, lines: [String], at location: Location,
                                    document: LedgerDocument, requireComplete: Bool,
                                    previous: Snapshot? = nil) throws -> Snapshot {
         struct PriceKey: Hashable {
@@ -310,8 +597,9 @@ enum LedgerFiles {
             var currency: String
             var quote: String
         }
+        let folder = location.baseURL
         guard document.files.contains(path) else { throw LedgerFileError("This prices file is no longer in the ledger.") }
-        let target = folder.appendingPathComponent(path, isDirectory: false)
+        let target = targetURL(for: path, at: location)
         guard inside(target, folder: folder) else { throw LedgerFileError("The prices file is outside the selected folder.") }
         var validated: [(key: PriceKey, line: String)] = []
         for raw in lines {
@@ -335,24 +623,25 @@ enum LedgerFiles {
             toAppend.append(item.line)
         }
         if toAppend.isEmpty {
-            return try loadDocument(in: folder, requireComplete: requireComplete, previous: previous)
+            return try loadDocument(at: location, requireComplete: requireComplete, previous: previous)
         }
         let newline = snapshot.range(of: Data([13, 10])) != nil ? "\r\n" : "\n"
         let prefix = snapshot.isEmpty || snapshot.last == 10 ? "" : newline
         var output = snapshot
         output.append(contentsOf: (prefix + toAppend.joined(separator: newline) + newline).utf8)
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
+        let loaded = try loadDocument(at: location, override: (path, output), requireComplete: requireComplete, previous: previous)
         try rejectNewNotices(before: document, after: loaded.document)
         try writeVerified(output, matching: snapshot, to: target, inside: folder)
         return loaded
     }
 
-    private static func saveBudget(_ edit: LedgerBudgetEdit, expectedHash: Data?, in folder: URL,
+    private static func saveBudget(_ edit: LedgerBudgetEdit, expectedHash: Data?, at location: Location,
                                    document: LedgerDocument, requireComplete: Bool,
                                    previous: Snapshot? = nil) throws -> Snapshot {
+        let folder = location.baseURL
         let path = edit.path
         guard document.files.contains(path) else { throw LedgerFileError("This budget file is no longer in the ledger.") }
-        let target = folder.appendingPathComponent(path, isDirectory: false)
+        let target = targetURL(for: path, at: location)
         guard inside(target, folder: folder) else { throw LedgerFileError("The budget file is outside the selected folder.") }
         let snapshot = try read(target)
         if let expectedHash, Data(SHA256.hash(data: snapshot)) != expectedHash {
@@ -362,7 +651,7 @@ enum LedgerFiles {
         guard String(data: output, encoding: .utf8) != nil, !output.contains(0) else {
             throw LedgerFileError("Could not encode updated budget file.")
         }
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
+        let loaded = try loadDocument(at: location, override: (path, output), requireComplete: requireComplete, previous: previous)
         let candidate = loaded.document
         try rejectNewNotices(before: document, after: candidate)
         let checkDate = max(LedgerDates.calendar.startOfDay(for: .now), edit.month.firstDay)
@@ -454,13 +743,36 @@ enum LedgerFiles {
         case failure(path: String, error: Error)
     }
 
-    private static func loadDocument(in folder: URL, override: (path: String, data: Data)? = nil,
+    private static func loadDocument(at location: Location, override: (path: String, data: Data)? = nil,
                                      requireComplete: Bool = false, previous: Snapshot? = nil) throws -> Snapshot {
-        let boundary = FolderBoundary(folder)
+        let boundary = FolderBoundary(location.baseURL)
         let base = boundary.base
         let prefix = boundary.prefix
-        let rootName = LedgerDocument().root
-        let rootURL = base.appendingPathComponent(rootName, isDirectory: false).standardizedFileURL
+        let requestedRoot = location.rootPath
+        let rootURL: URL
+        let originalRootFile: URL?
+        switch location {
+        case .folder(_, _):
+            rootURL = base.appendingPathComponent(requestedRoot, isDirectory: false).standardizedFileURL
+            originalRootFile = nil
+        case .file(let fileURL):
+            rootURL = fileURL.standardizedFileURL
+            originalRootFile = fileURL
+        }
+        guard rootURL.path.hasPrefix(prefix), boundary.contains(rootURL) else {
+            throw LedgerOutsideFolderError("The primary ledger file is outside the selected folder.")
+        }
+        let rootPath = String(rootURL.path.dropFirst(prefix.count))
+        guard !rootPath.isEmpty else {
+            throw LedgerFileError("Choose a primary Beancount file.")
+        }
+
+        // Preserve the original security-scoped file URL when reading the root in single-file mode.
+        @inline(__always)
+        func coordinateURL(for stdURL: URL, path: String) -> URL {
+            if let originalRootFile, path == rootPath { return originalRootFile }
+            return stdURL
+        }
 
         // When refreshing or saving against a previous snapshot, expand previously cached includes
         // once and read + SHA-256 hash all candidate files in ONE batched NSFileCoordinator call.
@@ -493,7 +805,7 @@ enum LedgerFiles {
                 let rel = String(std.path.dropFirst(prefix.count))
                 if override?.path != rel, seenPrefetch.insert(rel).inserted {
                     prefetchPaths.append(rel)
-                    prefetchURLs.append(std)
+                    prefetchURLs.append(coordinateURL(for: std, path: rel))
                 }
                 return resolved
             }
@@ -508,7 +820,7 @@ enum LedgerFiles {
                 dfsExpectedOrder.append(rel)
                 if override?.path != rel, seenPrefetch.insert(rel).inserted {
                     prefetchPaths.append(rel)
-                    prefetchURLs.append(std)
+                    prefetchURLs.append(coordinateURL(for: std, path: rel))
                 }
                 guard let cached = previous.parsedFiles[rel] else {
                     canFastReuse = false
@@ -573,6 +885,7 @@ enum LedgerFiles {
         var wave: [URL] = [rootURL]
         let previousParsed = previous?.parsedFiles ?? [:]
         let cachedExpansionsSnapshot = prefetchedExpansions
+        var waveIndex = 0
 
         struct WaveTask: Sendable {
             let url: URL
@@ -606,7 +919,7 @@ enum LedgerFiles {
                 tasks.append(WaveTask(url: std, path: rel, identity: identity, preset: preset))
                 if preset == nil {
                     needReadIndices.append(taskIdx)
-                    needReadURLs.append(std)
+                    needReadURLs.append(coordinateURL(for: std, path: rel))
                 }
             }
 
@@ -623,6 +936,46 @@ enum LedgerFiles {
             let finalTasks = tasks
             let finalReads = readResults
             let taskCount = finalTasks.count
+
+            // Fast preflight for single-file opens: scan `include "..."` lines without running a
+            // full Beancount parse so multi-megabyte ledgers prompt for folder access immediately.
+            if waveIndex == 0, taskCount == 1, previous == nil, let singleFile = originalRootFile,
+               case .success(let item) = finalReads[0] {
+                let scannedIncludes = scanIncludePatterns(item.data)
+                if !scannedIncludes.isEmpty {
+                    let neededFolder = requiredFolder(for: singleFile, includePatterns: scannedIncludes)
+                    let escapesBase = scannedIncludes.contains { pattern in
+                        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let absolute: String
+                        if trimmed.hasPrefix("/") { absolute = trimmed }
+                        else if trimmed.hasPrefix("~") { absolute = (trimmed as NSString).expandingTildeInPath }
+                        else { absolute = base.path + "/" + trimmed }
+                        let std = URL(fileURLWithPath: absolute).standardizedFileURL
+                        return !std.path.hasPrefix(prefix) || !boundary.contains(std)
+                    }
+                    if escapesBase {
+                        throw LedgerNeedsFolderAccessError(
+                            file: singleFile,
+                            folder: neededFolder,
+                            includes: scannedIncludes,
+                            includeCount: scannedIncludes.count
+                        )
+                    }
+                    do {
+                        _ = try coordinatedDirectoryContents(at: base)
+                    } catch {
+                        if isPermissionError(error) {
+                            throw LedgerNeedsFolderAccessError(
+                                file: singleFile,
+                                folder: neededFolder,
+                                includes: scannedIncludes,
+                                includeCount: scannedIncludes.count
+                            )
+                        }
+                    }
+                }
+            }
+
             let outPtr = UnsafeMutablePointer<LoadedWaveFile?>.allocate(capacity: taskCount)
             outPtr.initialize(repeating: nil, count: taskCount)
             defer {
@@ -683,6 +1036,49 @@ enum LedgerFiles {
                 DispatchQueue.concurrentPerform(iterations: taskCount, execute: processTask)
             }
 
+            // When opened as a single file (without an explicit folder grant), if the primary file
+            // contains include directives we check whether its parent folder is readable or whether
+            // any include points outside it. That lets iOS ask once for the exact folder needed
+            // instead of failing obscurely inside NSFileCoordinator.
+            if waveIndex == 0, let singleFile = originalRootFile,
+               let rootOutcome = outPtr[0], case .ok(_, _, let rootParsed, let rootIncludes) = rootOutcome,
+               !rootParsed.includes.isEmpty {
+                let includePatterns = rootParsed.includes.map(\.path)
+                let neededFolder = requiredFolder(for: singleFile, includePatterns: includePatterns)
+                for inc in rootIncludes {
+                    if case .failure(_, let error) = inc {
+                        if error is LedgerOutsideFolderError {
+                            throw LedgerNeedsFolderAccessError(
+                                file: singleFile,
+                                folder: neededFolder,
+                                includes: includePatterns,
+                                includeCount: includePatterns.count
+                            )
+                        }
+                        if isPermissionError(error) {
+                            throw LedgerNeedsFolderAccessError(
+                                file: singleFile,
+                                folder: neededFolder,
+                                includes: includePatterns,
+                                includeCount: includePatterns.count
+                            )
+                        }
+                    }
+                }
+                do {
+                    _ = try coordinatedDirectoryContents(at: base)
+                } catch {
+                    if isPermissionError(error) {
+                        throw LedgerNeedsFolderAccessError(
+                            file: singleFile,
+                            folder: neededFolder,
+                            includes: includePatterns,
+                            includeCount: includePatterns.count
+                        )
+                    }
+                }
+            }
+
             var nextWave: [URL] = []
             for i in 0 ..< taskCount {
                 let task = tasks[i]
@@ -697,6 +1093,7 @@ enum LedgerFiles {
                 }
             }
             wave = nextWave
+            waveIndex += 1
         }
 
         // Exact DFS pre-order traversal to preserve deterministic file order, tie-breaking,
@@ -715,11 +1112,24 @@ enum LedgerFiles {
         let prevOrder = previous?.fileOrder ?? []
         let prevFingerprint = previous?.fingerprint ?? [:]
 
+        var rootIncludePatterns: [String] = []
+        if let rootOutcome = loadedByIdentity[resolveIdentity(rootURL)],
+           case .ok(_, _, let rootParsed, _) = rootOutcome {
+            rootIncludePatterns = rootParsed.includes.map(\.path)
+        }
+
         func walkDFS(_ file: URL, referringPath: String? = nil, line: Int = 0) throws {
             let std = file.standardizedFileURL
             let identity = resolveIdentity(std)
             guard boundary.containsResolved(identity), std.path.hasPrefix(prefix) else {
-                throw LedgerFileError("Includes must be inside the selected folder.")
+                if let singleFile = originalRootFile, referringPath != nil {
+                    throw LedgerNeedsFolderAccessError(
+                        file: singleFile,
+                        includes: rootIncludePatterns,
+                        includeCount: rootIncludePatterns.count
+                    )
+                }
+                throw LedgerOutsideFolderError("Includes must be inside the selected folder.")
             }
             let path = String(std.path.dropFirst(prefix.count))
             guard visited.insert(identity).inserted else { return }
@@ -731,17 +1141,24 @@ enum LedgerFiles {
                     events.append(.notice(path: referringPath, line: line, message: "Could not read \(path): \(err.localizedDescription)"))
                     return
                 } else {
-                    throw LedgerFileError("Could not open \(path). Select the folder containing \(path) and its includes.\n\n\(err.localizedDescription)")
+                    throw LedgerFileError("Could not open \(path).\n\n\(err.localizedDescription)")
                 }
             }
             switch outcome {
             case .failure(_, let error):
+                if let singleFile = originalRootFile, referringPath != nil, isPermissionError(error) {
+                    throw LedgerNeedsFolderAccessError(
+                        file: singleFile,
+                        includes: rootIncludePatterns,
+                        includeCount: rootIncludePatterns.count
+                    )
+                }
                 if requireComplete { throw LedgerAccessError(error) }
                 if let referringPath {
                     allMatchedPrevious = false
                     events.append(.notice(path: referringPath, line: line, message: "Could not read \(path): \(error.localizedDescription)"))
                 } else {
-                    throw LedgerFileError("Could not open \(path). Select the folder containing \(path) and its includes.\n\n\(error.localizedDescription)")
+                    throw LedgerFileError("Could not open \(path).\n\n\(error.localizedDescription)")
                 }
             case .ok(_, let hash, let parsed, let includes):
                 if allMatchedPrevious {
@@ -757,6 +1174,22 @@ enum LedgerFiles {
                 for inc in includes {
                     switch inc {
                     case .failure(let incLine, let error):
+                        if let singleFile = originalRootFile, error is LedgerOutsideFolderError || isPermissionError(error) {
+                            let targetFolder: URL
+                            if let outside = error as? LedgerOutsideFolderError,
+                               let pattern = outside.pattern,
+                               let dir = outside.baseDirectory {
+                                targetFolder = requiredFolder(covering: base, file: singleFile, pattern: pattern, baseDirectory: dir)
+                            } else {
+                                targetFolder = requiredFolder(for: singleFile, includePatterns: rootIncludePatterns)
+                            }
+                            throw LedgerNeedsFolderAccessError(
+                                file: singleFile,
+                                folder: targetFolder,
+                                includes: rootIncludePatterns,
+                                includeCount: rootIncludePatterns.count
+                            )
+                        }
                         if requireComplete { throw LedgerAccessError(error) }
                         allMatchedPrevious = false
                         events.append(.notice(path: path, line: incLine, message: error.localizedDescription))
@@ -764,6 +1197,8 @@ enum LedgerFiles {
                         for match in urls {
                             do {
                                 try walkDFS(match, referringPath: path, line: incLine)
+                            } catch let needsFolder as LedgerNeedsFolderAccessError {
+                                throw needsFolder
                             } catch {
                                 if requireComplete { throw LedgerAccessError(error) }
                                 allMatchedPrevious = false
@@ -777,6 +1212,8 @@ enum LedgerFiles {
 
         do {
             try walkDFS(rootURL)
+        } catch let needsFolder as LedgerNeedsFolderAccessError {
+            throw needsFolder
         } catch {
             if requireComplete { throw LedgerAccessError(error) }
             throw error
@@ -790,6 +1227,7 @@ enum LedgerFiles {
 
         // Merge parsed fragments in exact DFS pre-order with pre-reserved capacities.
         var document = LedgerDocument()
+        document.root = rootPath
         var checks: [LedgerCheck] = []
         var totalTxns = 0
         var totalPrices = 0
@@ -891,13 +1329,17 @@ enum LedgerFiles {
         else if pattern.hasPrefix("~") { absolute = (pattern as NSString).expandingTildeInPath }
         else { absolute = directory.path + "/" + pattern }
         let prefix = boundary.prefix
-        guard absolute.hasPrefix(prefix) else { throw LedgerFileError("Include is outside the selected folder: \(pattern).") }
+        guard absolute.hasPrefix(prefix) else {
+            throw LedgerOutsideFolderError("Include is outside the selected folder: \(pattern).", pattern: pattern, baseDirectory: directory)
+        }
         let components = absolute.dropFirst(prefix.count).split(separator: "/").map(String.init)
         let fileManager = FileManager.default
         var globVisited: Set<String> = []
 
         func walk(_ current: URL, at index: Int) throws -> [URL] {
-            guard boundary.contains(current) else { throw LedgerFileError("Include is outside the selected folder: \(pattern).") }
+            guard boundary.contains(current) else {
+                throw LedgerOutsideFolderError("Include is outside the selected folder: \(pattern).", pattern: pattern, baseDirectory: directory)
+            }
             if index == components.count {
                 let isDirectory = (try? current.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
                 return isDirectory ? [] : [current]
@@ -936,15 +1378,27 @@ enum LedgerFiles {
         return try walk(folder, at: 0).sorted { $0.path < $1.path }
     }
 
-    static func stageImportWorkspace(folder: URL, configRelativePath: String) throws -> StagedImportWorkspace {
+    static func stageImportWorkspace(folder: URL, configRelativePath: String, rootPath: String = defaultRootName) throws -> StagedImportWorkspace {
         try withAccess(to: folder) {
             let base = folder.standardizedFileURL
             let trimmedConfig = configRelativePath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedConfig.isEmpty else {
                 throw LedgerFileError("No Fava import_config option is configured in your ledger.")
             }
-            let configSource = base.appendingPathComponent(trimmedConfig, isDirectory: false).standardizedFileURL
-            guard inside(configSource, folder: base) else {
+            let rootDir = base.appendingPathComponent(rootPath, isDirectory: false).standardizedFileURL.deletingLastPathComponent()
+            let primaryCandidate = rootDir.appendingPathComponent(trimmedConfig, isDirectory: false).standardizedFileURL
+            let fallbackCandidate = base.appendingPathComponent(trimmedConfig, isDirectory: false).standardizedFileURL
+            guard inside(primaryCandidate, folder: base) || inside(fallbackCandidate, folder: base) else {
+                throw LedgerFileError("The import_config path (\(trimmedConfig)) must stay inside the selected ledger folder.")
+            }
+            let configSource: URL
+            if inside(primaryCandidate, folder: base), FileManager.default.fileExists(atPath: primaryCandidate.path) {
+                configSource = primaryCandidate
+            } else if inside(fallbackCandidate, folder: base), FileManager.default.fileExists(atPath: fallbackCandidate.path) {
+                configSource = fallbackCandidate
+            } else if inside(primaryCandidate, folder: base) {
+                configSource = primaryCandidate
+            } else {
                 throw LedgerFileError("The import_config path (\(trimmedConfig)) must stay inside the selected ledger folder.")
             }
 
@@ -1004,15 +1458,18 @@ enum LedgerFiles {
                 // Always materialize the configured entry script itself first (handles evicted iCloud placeholder).
                 try copyCoordinated(from: configSource)
 
-                if configDir.standardizedFileURL.resolvingSymlinksInPath().path != base.resolvingSymlinksInPath().path {
+                let configResolved = configDir.standardizedFileURL.resolvingSymlinksInPath().path
+                let baseResolved = base.resolvingSymlinksInPath().path
+                let rootDirResolved = rootDir.resolvingSymlinksInPath().path
+                if configResolved != baseResolved && configResolved != rootDirResolved {
                     try walkDirectory(configDir, depth: 0)
                 } else {
                     // Config sits at ledger root: stage sibling .py/.json files and an optional `importers/` tree.
-                    let topEntries = try coordinatedDirectoryContents(at: base)
+                    let topEntries = try coordinatedDirectoryContents(at: configDir)
                     for item in topEntries {
                         let name = demangleICloudPlaceholder(item.lastPathComponent) ?? item.lastPathComponent
                         if name.hasPrefix(".") || skippedDirs.contains(name) { continue }
-                        let target = base.appendingPathComponent(name)
+                        let target = configDir.appendingPathComponent(name)
                         let isDir = (try? target.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
                         if isDir && (name == "importers" || name == "import") {
                             try walkDirectory(target, depth: 0)
@@ -1033,17 +1490,28 @@ enum LedgerFiles {
         }
     }
 
-    static func listImportDirFiles(folder: URL, importDirs: [String]) throws -> [ImportDirItem] {
+    static func listImportDirFiles(folder: URL, importDirs: [String], rootPath: String = defaultRootName) throws -> [ImportDirItem] {
         withAccess(to: folder) {
             let base = folder.standardizedFileURL
+            let rootDir = base.appendingPathComponent(rootPath, isDirectory: false).standardizedFileURL.deletingLastPathComponent()
             let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
             var items: [ImportDirItem] = []
             var seen: Set<String> = []
 
             for dirSpec in importDirs {
-                let dirURL = base.appendingPathComponent(dirSpec, isDirectory: true).standardizedFileURL
-                guard inside(dirURL, folder: base) else { continue }
-                guard let entries = try? coordinatedDirectoryContents(at: dirURL) else { continue }
+                let primaryURL = rootDir.appendingPathComponent(dirSpec, isDirectory: true).standardizedFileURL
+                let fallbackURL = base.appendingPathComponent(dirSpec, isDirectory: true).standardizedFileURL
+                let dirURL: URL
+                let entries: [URL]
+                if inside(primaryURL, folder: base), let found = try? coordinatedDirectoryContents(at: primaryURL) {
+                    dirURL = primaryURL
+                    entries = found
+                } else if inside(fallbackURL, folder: base), let found = try? coordinatedDirectoryContents(at: fallbackURL) {
+                    dirURL = fallbackURL
+                    entries = found
+                } else {
+                    continue
+                }
                 for entry in entries {
                     let rawName = entry.lastPathComponent
                     let displayName: String
@@ -1126,6 +1594,95 @@ enum LedgerFiles {
         let accessed = folder.startAccessingSecurityScopedResource()
         defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
         return try work()
+    }
+
+    /// Zero-AST byte scan for top-level `include "..."` lines, skipping `;` comments and `"""` blocks.
+    private static func scanIncludePatterns(_ data: Data) -> [String] {
+        let includeWord: [UInt8] = Array("include".utf8)
+        return data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return [] }
+            let count = bytes.count
+            var i = 0
+            if count >= 3, base[0] == 0xEF, base[1] == 0xBB, base[2] == 0xBF {
+                i = 3
+            }
+            var patterns: [String] = []
+            var inTripleQuote = false
+
+            while i < count {
+                let lineStart = i
+                var lineEnd = i
+                while lineEnd < count && base[lineEnd] != 10 {
+                    lineEnd += 1
+                }
+                let effectiveEnd = (lineEnd > lineStart && base[lineEnd - 1] == 13) ? lineEnd - 1 : lineEnd
+
+                if inTripleQuote {
+                    var j = lineStart
+                    while j + 2 < effectiveEnd {
+                        if base[j] == 0x5C { j += 2; continue }
+                        if base[j] == 0x22 && base[j + 1] == 0x22 && base[j + 2] == 0x22 {
+                            inTripleQuote = false
+                            break
+                        }
+                        j += 1
+                    }
+                } else {
+                    var j = lineStart
+                    while j < effectiveEnd && (base[j] == 0x20 || base[j] == 0x09) { j += 1 }
+                    if j + includeWord.count < effectiveEnd,
+                       base[j] == includeWord[0] {
+                        var matches = true
+                        for k in 1..<includeWord.count where base[j + k] != includeWord[k] {
+                            matches = false
+                            break
+                        }
+                        let after = j + includeWord.count
+                        if matches && (base[after] == 0x20 || base[after] == 0x09) {
+                            var p = after
+                            while p < effectiveEnd && (base[p] == 0x20 || base[p] == 0x09) { p += 1 }
+                            if p < effectiveEnd && base[p] == 0x22 {
+                                p += 1
+                                var decoded: [UInt8] = []
+                                var closed = false
+                                while p < effectiveEnd {
+                                    let b = base[p]
+                                    if b == 0x5C, p + 1 < effectiveEnd {
+                                        decoded.append(base[p + 1])
+                                        p += 2
+                                    } else if b == 0x22 {
+                                        closed = true
+                                        break
+                                    } else {
+                                        decoded.append(b)
+                                        p += 1
+                                    }
+                                }
+                                if closed, let str = String(bytes: decoded, encoding: .utf8), !str.isEmpty {
+                                    patterns.append(str)
+                                }
+                            }
+                        }
+                    }
+                    // Track multiline triple-quoted strings outside comments.
+                    var s = j
+                    while s < effectiveEnd {
+                        let b = base[s]
+                        if b == 0x3B { break } // ; comment
+                        if b == 0x5C { s += 2; continue }
+                        if s + 2 < effectiveEnd && b == 0x22 && base[s + 1] == 0x22 && base[s + 2] == 0x22 {
+                            inTripleQuote.toggle()
+                            s += 3
+                            continue
+                        }
+                        s += 1
+                    }
+                }
+                i = lineEnd + 1
+            }
+            return patterns
+        }
     }
 
     /// Strict RFC 3629 UTF-8 validation without allocating a full-file String copy.

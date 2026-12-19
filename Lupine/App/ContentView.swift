@@ -1,6 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import OSLog
+#if os(iOS)
+import UIKit
+#endif
 
 struct ContentView: View {
     enum Tab: String, CaseIterable, Identifiable {
@@ -32,6 +35,7 @@ struct ContentView: View {
     @State private var budgets = BudgetBuilder()
     @State private var tab: Tab
     @State private var today = LedgerDates.calendar.startOfDay(for: .now)
+    @State private var pickingFile = false
     @State private var pickingFolder = false
     @State private var pickingImportFile = false
     @State private var showingImportDirSheet = false
@@ -55,44 +59,76 @@ struct ContentView: View {
         self.previewSample = previewSample
     }
 
-    private var acbKey: String? { store.folder.map { "lupine.acb-accounts:" + $0.standardizedFileURL.path } }
+    private var acbKey: String? { store.storageKey.map { "lupine.acb-accounts:" + $0 } }
+    private var legacyACBKey: String? {
+        guard store.rootPath == LedgerFiles.defaultRootName else { return nil }
+        return store.folder.map { "lupine.acb-accounts:" + $0.standardizedFileURL.path }
+    }
+    private static var ledgerContentTypes: [UTType] {
+        var types: [UTType] = []
+        if let beancount = UTType(filenameExtension: "beancount") { types.append(beancount) }
+        if let bean = UTType(filenameExtension: "bean") { types.append(bean) }
+        types.append(contentsOf: [.plainText, .data])
+        return types
+    }
     private var acbRoots: Set<String> {
         let selected = acbSelection?.source == store.sourceID ? acbSelection?.roots : nil
         return selected ?? store.document?.acb.accountRoots ?? []
     }
 
+    private var showsOnboarding: Bool {
+        guard store.document == nil else { return false }
+        switch store.state {
+        case .empty, .needsFolderAccess, .failed: return true
+        case .starting, .opening, .ready, .stale: return false
+        }
+    }
+
     var body: some View {
-        TabView(selection: $tab) {
-            ForEach(Tab.allCases) { item in
-                LedgerTab(
-                    tab: item,
-                    isActive: tab == item,
+        Group {
+            if showsOnboarding {
+                LedgerOnboardingView(
                     store: store,
-                    reports: reports,
-                    journalBuilder: journalBuilder,
-                    budgets: budgets,
-                    today: today,
-                    acbRoots: acbRoots,
-                    range: $statementRange,
-                    custom: $statementCustom,
-                    mode: $statementMode,
-                    gainBasis: $statementGainBasis,
-                    chartCurrency: $statementChartCurrency,
-                    balanceCurrencies: $statementBalanceCurrencies,
-                    budgetMonth: $budgetMonth,
-                    budgetCurrency: $budgetCurrency,
+                    openFile: { pickingFile = true },
                     openFolder: { pickingFolder = true },
-                    openImportFile: { pickingImportFile = true },
-                    openImportDir: { showingImportDirSheet = true },
-                    saveACBRoots: saveACBRoots
+                    exploreSample: { Task { await store.exploreSample() } },
+                    cancel: { store.disconnect() }
                 )
-                    .tabItem { Label(item.rawValue, systemImage: item.icon) }
-                    .tag(item)
+            } else {
+                TabView(selection: $tab) {
+                    ForEach(Tab.allCases) { item in
+                        LedgerTab(
+                            tab: item,
+                            isActive: tab == item,
+                            store: store,
+                            reports: reports,
+                            journalBuilder: journalBuilder,
+                            budgets: budgets,
+                            today: today,
+                            acbRoots: acbRoots,
+                            range: $statementRange,
+                            custom: $statementCustom,
+                            mode: $statementMode,
+                            gainBasis: $statementGainBasis,
+                            chartCurrency: $statementChartCurrency,
+                            balanceCurrencies: $statementBalanceCurrencies,
+                            budgetMonth: $budgetMonth,
+                            budgetCurrency: $budgetCurrency,
+                            openFile: { pickingFile = true },
+                            openFolder: { pickingFolder = true },
+                            openImportFile: { pickingImportFile = true },
+                            openImportDir: { showingImportDirSheet = true },
+                            saveACBRoots: saveACBRoots
+                        )
+                        .tabItem { Label(item.rawValue, systemImage: item.icon) }
+                        .tag(item)
+                    }
+                }
+                // A new source must never inherit a navigation route, modal, or scroll position.
+                // A revision on the same source deliberately does not change this identity.
+                .id(store.sourceID)
             }
         }
-        // A new source must never inherit a navigation route, modal, or scroll position.
-        // A revision on the same source deliberately does not change this identity.
-        .id(store.sourceID)
         .onChange(of: store.sourceID) { _, _ in
             statementChartCurrency = nil
             statementBalanceCurrencies = nil
@@ -105,12 +141,33 @@ struct ContentView: View {
         .background(LedgerStyle.background.ignoresSafeArea())
         .foregroundStyle(LedgerStyle.ink)
         .tint(LedgerStyle.accent)
-        .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+        .fileImporter(isPresented: $pickingFile, allowedContentTypes: Self.ledgerContentTypes) { result in
             switch result {
-            case .success(let folder): Task { await store.connect(folder) }
+            case .success(let file): Task { await store.connectFile(file) }
             case .failure(let error): store.errorMessage = error.localizedDescription
             }
         }
+        #if os(iOS)
+        .background {
+            FolderAccessPicker(
+                isPresented: $pickingFolder,
+                initialDirectory: store.pendingFolderHint
+            ) { folder in
+                Task { await store.grantFolder(folder) }
+            }
+            .frame(width: 0, height: 0)
+        }
+        #else
+        .background {
+            Color.clear
+                .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+                    switch result {
+                    case .success(let folder): Task { await store.grantFolder(folder) }
+                    case .failure(let error): store.errorMessage = error.localizedDescription
+                    }
+                }
+        }
+        #endif
         .background {
             Color.clear
                 .fileImporter(
@@ -132,6 +189,7 @@ struct ContentView: View {
             ImportReviewView(
                 file: item,
                 store: store,
+                openFile: { pickingFile = true },
                 openFolder: { pickingFolder = true },
                 onClose: {
                     let closing = pendingImport
@@ -144,7 +202,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingImportDirSheet) {
             if let folder = store.folder, let dirs = store.document?.importSettings.importDirs, !dirs.isEmpty {
-                ImportDirPickerSheet(folder: folder, importDirs: dirs) { picked in
+                ImportDirPickerSheet(folder: folder, rootPath: store.rootPath ?? LedgerFiles.defaultRootName, importDirs: dirs) { picked in
                     presentImport(picked)
                 }
             }
@@ -162,11 +220,13 @@ struct ContentView: View {
         }
         .onChange(of: store.revision) { _, _ in
             if store.document != nil, acbSelection?.source != store.sourceID {
-                acbSelection = (store.sourceID, acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0).map(Set.init) })
+                let saved = acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0) }
+                    ?? legacyACBKey.flatMap { UserDefaults.standard.stringArray(forKey: $0) }
+                acbSelection = (store.sourceID, saved.map(Set.init))
             }
             schedulePriceUpdateIfNeeded()
         }
-        .onChange(of: store.folder) { _, _ in
+        .onChange(of: store.storageKey) { _, _ in
             schedulePriceUpdateIfNeeded()
         }
         .onChange(of: store.state) { _, state in
@@ -231,12 +291,12 @@ struct ContentView: View {
 
     private func schedulePriceUpdateIfNeeded() {
         guard !previewSample, !store.isSample,
-              let folder = store.folder,
+              let storageKey = store.storageKey,
               let document = store.document,
               store.state == .ready else { return }
         if priceUpdateTask != nil, priceUpdateSourceID == store.sourceID { return }
         let updateDay = today
-        guard LedgerPriceUpdater.shouldRun(for: folder, today: updateDay) else { return }
+        guard LedgerPriceUpdater.shouldRun(for: storageKey, today: updateDay) else { return }
         let sourceID = store.sourceID
         priceUpdateTask?.cancel()
         priceUpdateSourceID = sourceID
@@ -256,7 +316,7 @@ struct ContentView: View {
                 wrote = await store.applySilentPriceUpdate(path: result.targetFile, lines: result.lines, expectedSourceID: sourceID)
             }
             if wrote && !result.hadTransientFailure {
-                LedgerPriceUpdater.markRan(for: folder, today: updateDay)
+                LedgerPriceUpdater.markRan(for: storageKey, today: updateDay)
                 LedgerPriceUpdater.logger.notice("Marked daily price update complete for \(LedgerDates.iso(updateDay), privacy: .public)")
             } else {
                 LedgerPriceUpdater.logger.warning("Not marking daily price update complete (wrote=\(wrote), transientFailure=\(result.hadTransientFailure)); will retry on next open")
@@ -411,6 +471,7 @@ private struct LedgerTab: View {
     @Binding var balanceCurrencies: Set<String>?
     @Binding var budgetMonth: LedgerYearMonth?
     @Binding var budgetCurrency: String?
+    let openFile: () -> Void
     let openFolder: () -> Void
     let openImportFile: () -> Void
     let openImportDir: () -> Void
@@ -522,7 +583,8 @@ private struct LedgerTab: View {
                             },
                             duplicate: { tx in
                                 duplicateTransaction(tx, source: route.scope.source)
-                            }
+                            },
+                            openFolder: openFolder
                         )
                         .toolbar { ToolbarItem(placement: .primaryAction) { addButton(route.path, source: route.scope.source) } }
                     }
@@ -572,7 +634,7 @@ private struct LedgerTab: View {
         }
 
         return LedgerPage(store: store, hasReport: hasReport, preparing: preparing, preparingLabel: preparingLabel,
-                          refreshable: tab != .budget, opaqueNavBar: tab != .budget) {
+                          refreshable: tab != .budget, opaqueNavBar: tab != .budget, openFolder: openFolder) {
             if tab == .budget {
                 if let presentedBudget, let document = store.document {
                     BudgetSurface(
@@ -669,54 +731,22 @@ private struct LedgerTab: View {
 
     @ViewBuilder private var openingPanel: some View {
         switch store.state {
-        case .starting, .opening, .ready, .stale:
+        case .starting, .opening, .ready, .stale, .empty, .needsFolderAccess, .failed:
             LedgerDelayedSkeleton(layout: loadingLayout)
-        case .empty:
-            VStack(alignment: .leading, spacing: 8) {
-                Text("No ledger open").font(.headline)
-                Text("Choose your ledger folder in Files.").font(.subheadline).foregroundStyle(LedgerStyle.muted)
-                HStack(spacing: 12) {
-                    Button(action: openFolder) {
-                        Text("Open Ledger Folder")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(LedgerStyle.accentTint, in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    Button { Task { await store.exploreSample() } } label: {
-                        Text("Explore Sample")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                    }
-                }
-                .padding(.top, 4)
-            }
-            .font(.subheadline)
-            .padding(.horizontal, LedgerStyle.margin)
-            .padding(.top, 16)
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Couldn’t open ledger").font(.headline)
-                Text(message).font(.subheadline).foregroundStyle(LedgerStyle.muted)
-                HStack(spacing: 12) {
-                    Button { Task { await store.retry() } } label: { Text("Retry").frame(minWidth: 44, minHeight: 44) }
-                    Button(action: openFolder) { Text("Choose Folder").frame(minHeight: 44) }
-                }
-            }
-            .font(.subheadline)
-            .padding(.horizontal, LedgerStyle.margin)
-            .padding(.top, 16)
         }
     }
 
     private var sourceMenu: some View {
         Menu {
-            Button(action: openFolder) { Label("Open Folder…", systemImage: "folder") }
-            if store.folder != nil {
+            Button(action: openFile) { Label("Open Ledger…", systemImage: "doc.text") }
+            if store.hasSource {
                 Divider()
                 Button(action: openImportFile) { Label("Import Statement…", systemImage: "square.and.arrow.down") }
                 if let dirs = store.document?.importSettings.importDirs, !dirs.isEmpty {
                     let label = dirs.count == 1 ? "Import from \(dirs[0])…" : "Import from Folder…"
-                    Button(action: openImportDir) { Label(label, systemImage: "doc.text.magnifyingglass") }
+                    Button {
+                        if store.folder == nil { openFolder() } else { openImportDir() }
+                    } label: { Label(label, systemImage: "doc.text.magnifyingglass") }
                 }
                 Divider()
                 Button { Task { await store.refresh() } } label: { Label("Reload", systemImage: "arrow.clockwise") }
@@ -726,7 +756,7 @@ private struct LedgerTab: View {
                 Button { sheet = .notices } label: { Label("Ledger Notices", systemImage: "exclamationmark.triangle") }
             }
         } label: {
-            Label("Ledger Files", systemImage: "folder")
+            Label("Ledger Files", systemImage: "doc.text")
                 .labelStyle(.iconOnly)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
@@ -945,7 +975,8 @@ private struct LedgerTab: View {
     }
 
     @ViewBuilder private var writeStatus: some View {
-        if case .stale = store.state {
+        switch store.state {
+        case .stale:
             LedgerStatusPanel(
                 title: "Changes are unavailable",
                 detail: "Reload the ledger successfully to save. Your draft is kept open.",
@@ -954,6 +985,18 @@ private struct LedgerTab: View {
             )
             .padding(.horizontal, LedgerStyle.margin)
             .padding(.bottom, 6)
+        case .needsFolderAccess(let request):
+            LedgerStatusPanel(
+                title: "Allow access to “\(request.folderName)”",
+                detail: "Select “\(request.folderName)” so Lupine can read included files and save changes.",
+                store: store,
+                actionTitle: "Select Folder…",
+                action: openFolder
+            )
+            .padding(.horizontal, LedgerStyle.margin)
+            .padding(.bottom, 6)
+        default:
+            EmptyView()
         }
     }
 
@@ -1024,6 +1067,7 @@ private struct AccountPage: View {
     let open: (LedgerTransaction, LedgerFormat) -> Void
     let jumpToAccount: (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void
     let duplicate: (LedgerTransaction) -> Void
+    let openFolder: () -> Void
     @State private var range: LedgerRange
     @State private var custom: LedgerPeriod
     @State private var pickingDates = false
@@ -1036,7 +1080,8 @@ private struct AccountPage: View {
          today: Date, isActive: Bool,
          open: @escaping (LedgerTransaction, LedgerFormat) -> Void,
          jumpToAccount: @escaping (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void,
-         duplicate: @escaping (LedgerTransaction) -> Void) {
+         duplicate: @escaping (LedgerTransaction) -> Void,
+         openFolder: @escaping () -> Void) {
         self.route = route
         self.store = store
         self.reports = reports
@@ -1045,6 +1090,7 @@ private struct AccountPage: View {
         self.open = open
         self.jumpToAccount = jumpToAccount
         self.duplicate = duplicate
+        self.openFolder = openFolder
         _range = State(initialValue: route.range)
         _custom = State(initialValue: route.custom)
     }
@@ -1070,7 +1116,7 @@ private struct AccountPage: View {
         let activeScope = snapshot?.request.scope ?? request.scope
         let activePeriod = activeScope.period
         let name = LedgerAccountNames.short(route.path)
-        LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request, preparingLabel: "Preparing account…") {
+        LedgerPage(store: store, hasReport: report != nil, preparing: snapshot?.request != request, preparingLabel: "Preparing account…", openFolder: openFolder) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -1206,11 +1252,12 @@ private struct LedgerPage<Content: View>: View {
         case coldStart
         case refresh(String)
         case stale(String, busy: Bool)
+        case needsFolderAccess(LedgerFolderRequest, busy: Bool)
 
         var isLoading: Bool {
             switch self {
             case .coldStart, .refresh: true
-            case .none, .stale: false
+            case .none, .stale, .needsFolderAccess: false
             }
         }
     }
@@ -1221,6 +1268,7 @@ private struct LedgerPage<Content: View>: View {
     var preparingLabel = "Preparing report…"
     var refreshable = true
     var opaqueNavBar = true
+    var openFolder: (() -> Void)? = nil
     @ViewBuilder var content: Content
     @State private var showLoading = false
 
@@ -1231,9 +1279,12 @@ private struct LedgerPage<Content: View>: View {
                 return .coldStart
             case .ready, .stale:
                 return .refresh(preparingLabel)
-            case .empty, .failed:
+            case .empty, .failed, .needsFolderAccess:
                 return .none
             }
+        }
+        if case .needsFolderAccess(let request) = store.state {
+            return .needsFolderAccess(request, busy: store.isBusy)
         }
         if case .stale(let message) = store.state {
             return .stale(message, busy: store.isBusy)
@@ -1295,6 +1346,17 @@ private struct LedgerPage<Content: View>: View {
                         store: store,
                         busy: busy,
                         retry: true
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                case .needsFolderAccess(let request, let busy):
+                    LedgerStatusPanel(
+                        title: "Allow access to “\(request.folderName)”",
+                        detail: "Showing the last loaded report. Select “\(request.folderName)” to read its includes.",
+                        store: store,
+                        busy: busy,
+                        retry: openFolder == nil,
+                        actionTitle: openFolder != nil ? "Select Folder…" : nil,
+                        action: openFolder
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 case .none, .coldStart:
@@ -1387,6 +1449,66 @@ private struct LedgerNoticesView: View {
         .tint(LedgerStyle.accent)
     }
 }
+
+#if os(iOS)
+private struct FolderAccessPicker: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    var initialDirectory: URL?
+    var onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        UIViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        context.coordinator.parent = self
+        guard isPresented, !context.coordinator.presenting, uiViewController.view.window != nil else { return }
+        guard let presenter = Self.topViewController(from: uiViewController) else { return }
+        context.coordinator.presenting = true
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        picker.directoryURL = initialDirectory
+        picker.delegate = context.coordinator
+        picker.presentationController?.delegate = context.coordinator
+        presenter.present(picker, animated: true)
+    }
+
+    private static func topViewController(from controller: UIViewController) -> UIViewController? {
+        var current: UIViewController? = controller
+        while let next = current?.presentedViewController {
+            current = next
+        }
+        return current
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        var parent: FolderAccessPicker
+        var presenting = false
+
+        init(parent: FolderAccessPicker) { self.parent = parent }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            presenting = false
+            parent.isPresented = false
+            if let url = urls.first {
+                parent.onPick(url)
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            presenting = false
+            parent.isPresented = false
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            presenting = false
+            parent.isPresented = false
+        }
+    }
+}
+#endif
 
 #Preview("16 Pro · Income", traits: .fixedLayout(width: 402, height: 874)) {
     LedgerPhonePreview(tab: .income)

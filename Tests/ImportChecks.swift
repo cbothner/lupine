@@ -87,6 +87,28 @@ enum ImportChecks {
             rejectedEscape = true
         }
         try check(rejectedEscape, "rejected import_config outside ledger folder")
+
+        // Subfolder rootPath resolves import_config and import_dirs relative to the root file's directory.
+        let nestedRootDir = folder.appendingPathComponent("ledgers", isDirectory: true)
+        let nestedImportDir = nestedRootDir.appendingPathComponent("import", isDirectory: true)
+        let nestedDocsDir = nestedRootDir.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedImportDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nestedDocsDir, withIntermediateDirectories: true)
+        try Data("CONFIG = []\n".utf8).write(to: nestedImportDir.appendingPathComponent("import.py"))
+        try Data("date,desc,amt\n".utf8).write(to: nestedDocsDir.appendingPathComponent("bank.csv"))
+        let nestedStaged = try LedgerFiles.stageImportWorkspace(
+            folder: folder,
+            configRelativePath: "import/import.py",
+            rootPath: "ledgers/main.beancount"
+        )
+        defer { nestedStaged.cleanup() }
+        try check(nestedStaged.configURL.path.hasSuffix("ledgers/import/import.py"), "staged nested config relative to rootPath")
+        let nestedDocs = try LedgerFiles.listImportDirFiles(
+            folder: folder,
+            importDirs: ["docs"],
+            rootPath: "ledgers/main.beancount"
+        )
+        try check(nestedDocs.count == 1 && nestedDocs[0].relativePath == "ledgers/docs/bank.csv", "listed import_dirs relative to rootPath")
     }
 
     private static func endToEndCSVImportEditAndBatchSave() throws {
