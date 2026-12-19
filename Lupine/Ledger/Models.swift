@@ -831,7 +831,11 @@ struct LedgerBudgetSettings: Sendable {
     var files: [String] = []
 
     var isConfigured: Bool {
-        enabled || startDate != nil || !budgetAccounts.isEmpty || !directives.isEmpty
+        enabled || hasEnvelopeDirectives
+    }
+
+    var hasEnvelopeDirectives: Bool {
+        !files.isEmpty || startDate != nil || !budgetAccounts.isEmpty || !directives.isEmpty
     }
 
     var effectiveStartDate: LedgerYearMonth {

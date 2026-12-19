@@ -84,6 +84,14 @@ struct ContentView: View {
         }
     }
 
+    private var showBudgetTab: Bool {
+        store.document?.budget.hasEnvelopeDirectives == true
+    }
+
+    private var visibleTabs: [Tab] {
+        showBudgetTab ? Tab.allCases : Tab.allCases.filter { $0 != .budget }
+    }
+
     var body: some View {
         Group {
             if showsOnboarding {
@@ -96,7 +104,7 @@ struct ContentView: View {
                 )
             } else {
                 TabView(selection: $tab) {
-                    ForEach(Tab.allCases) { item in
+                    ForEach(visibleTabs) { item in
                         LedgerTab(
                             tab: item,
                             isActive: tab == item,
@@ -218,7 +226,11 @@ struct ContentView: View {
             else { await store.restore() }
             consumeSharedInboxIfNeeded()
         }
+        .onChange(of: showBudgetTab) { _, shown in
+            if !shown && tab == .budget { tab = .income }
+        }
         .onChange(of: store.revision) { _, _ in
+            if store.document != nil && !showBudgetTab && tab == .budget { tab = .income }
             if store.document != nil, acbSelection?.source != store.sourceID {
                 let saved = acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0) }
                     ?? legacyACBKey.flatMap { UserDefaults.standard.stringArray(forKey: $0) }

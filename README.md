@@ -17,7 +17,7 @@ Pick your primary `.beancount` (or `.bean`) file in Files (for example, in iClou
 ## What's in it
 
 - **Income & Balance** — Period activity for Income Statement, cumulative balances as of the end date for Balance Sheet. Defaults to **This year** in **CAD**. Single-child account chains collapse automatically, and Fava `collapse-pattern` options are honored. Tap any account for its own register (including subaccounts and all legs of matching transactions).
-- **Budget** — Envelope budgeting compatible with `fava-envelope`: monthly allocations, carryover, activity, remaining balance, and inline allocation editing.
+- **Budget** — Envelope budgeting compatible with `fava-envelope`: monthly allocations, carryover, activity, remaining balance, and inline allocation editing (hidden if your ledger has no `envelope` directives).
 - **Journal** — Chronological register with full account names and signed units. Tap a transaction to inspect, edit, or delete it right in its source file. Long-press a row to duplicate it or jump to another posting's account.
 - **Entry** — Tap **+** for a transaction, or long-press **+** for a `balance` assertion. Postings accept independent signs, currencies, `@` prices, and `{cost}` lots; leave one amount blank to auto-balance on submit (or fill it inline). Writes are validated for balance and lot booking before touching disk and default to your primary ledger file.
 - **Reloading** — Pull to refresh, use **Ledger Files → Reload**, or just switch back to the app. Unchanged files hit a cached parse result, so reloads are fast. If a reload fails (e.g. missing folder access), the last loaded report stays visible with a warning and editing locks until access returns.

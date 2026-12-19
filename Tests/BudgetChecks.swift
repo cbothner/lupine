@@ -385,5 +385,15 @@ struct BudgetChecks {
                   "sample budget edit switches Groceries to Auto")
         try check(updatedReport.month(current.next)?.envelope(for: "Expenses:Food:Groceries")?.isAuto == true,
                   "next month in sample matches Auto mode")
+
+        let emptyDoc = Beancount.parse(Data("2025-01-01 open Assets:Cash\n".utf8), path: "main.beancount").document
+        try check(!emptyDoc.budget.hasEnvelopeDirectives && !emptyDoc.budget.isConfigured,
+                  "ledger without envelope directives hides budget tab")
+
+        let extOnlyDoc = Beancount.parse(Data("2025-01-01 custom \"fava-extension\" \"fava_envelope\" \"{}\"\n".utf8), path: "main.beancount").document
+        try check(!extOnlyDoc.budget.hasEnvelopeDirectives && extOnlyDoc.budget.isConfigured,
+                  "fava_envelope extension without envelope directives still hides budget tab")
+
+        try check(doc.budget.hasEnvelopeDirectives, "sample ledger with envelope directives shows budget tab")
     }
 }
