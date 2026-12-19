@@ -29,10 +29,10 @@ struct ContentView: View {
     }
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var store = LedgerStore()
-    @State private var reports = ReportBuilder()
-    @State private var journalBuilder = JournalBuilder()
-    @State private var budgets = BudgetBuilder()
+    @State private var store: LedgerStore
+    @State private var reports = ReportBuilder(label: "report", diagnostics: .shared) { $0.account == nil }
+    @State private var journalBuilder = JournalBuilder(label: "journal", diagnostics: .shared)
+    @State private var budgets = BudgetBuilder(label: "budget", diagnostics: .shared)
     @State private var tab: Tab
     @State private var today = LedgerDates.calendar.startOfDay(for: .now)
     @State private var pickingFile = false
@@ -50,11 +50,15 @@ struct ContentView: View {
     @State private var statementBalanceCurrencies: Set<String>?
     @State private var budgetMonth: LedgerYearMonth?
     @State private var budgetCurrency: String?
+    @State private var pushedTabs: (source: Int, tabs: Set<Tab>) = (0, [])
     @State private var priceUpdateTask: Task<Void, Never>?
     @State private var priceUpdateSourceID: Int?
     private let previewSample: Bool
 
     init(tab: Tab = .income, previewSample: Bool = false) {
+        let store = LedgerStore()
+        store.onDiagnosticEvent = { LedgerDiagnostics.shared.record($0) }
+        _store = State(initialValue: store)
         _tab = State(initialValue: tab)
         self.previewSample = previewSample
     }
@@ -92,6 +96,49 @@ struct ContentView: View {
         showBudgetTab ? Tab.allCases : Tab.allCases.filter { $0 != .budget }
     }
 
+    private func isAtRoot(_ item: Tab) -> Bool {
+        guard pushedTabs.source == store.sourceID else { return true }
+        return !pushedTabs.tabs.contains(item)
+    }
+
+    private func setTabPushed(_ pushed: Bool, tab item: Tab, sourceID: Int) {
+        guard sourceID == store.sourceID else { return }
+        var tabs = pushedTabs.source == sourceID ? pushedTabs.tabs : []
+        if pushed { tabs.insert(item) } else { tabs.remove(item) }
+        pushedTabs = (sourceID, tabs)
+    }
+
+    private var statementPeriod: LedgerPeriod {
+        resolvedPeriod(range: statementRange, custom: statementCustom, today: today, document: store.document)
+    }
+
+    private var statementRequest: ReportRequest? {
+        guard store.document != nil, (tab == .income || tab == .balance), isAtRoot(tab) else { return nil }
+        let basis: LedgerGainBasis = statementMode == .market ? statementGainBasis : .lots
+        let period = statementPeriod
+        return .init(
+            scope: .init(
+                source: store.sourceID,
+                period: period,
+                chartCadence: statementRange.chartCadence(for: period),
+                mode: statementMode,
+                basis: basis,
+                acbRoots: basis == .acb ? acbRoots : []
+            ),
+            revision: store.revision
+        )
+    }
+
+    private var journalRequest: JournalRequest? {
+        guard store.document != nil, tab == .journal, isAtRoot(.journal) else { return nil }
+        return .init(source: store.sourceID, revision: store.revision)
+    }
+
+    private var budgetRequest: BudgetRequest? {
+        guard store.document != nil, tab == .budget, isAtRoot(.budget) else { return nil }
+        return .init(source: store.sourceID, revision: store.revision, today: today, currency: budgetCurrency)
+    }
+
     var body: some View {
         Group {
             if showsOnboarding {
@@ -103,6 +150,7 @@ struct ContentView: View {
                     cancel: { store.disconnect() }
                 )
             } else {
+                let boundSourceID = store.sourceID
                 TabView(selection: $tab) {
                     ForEach(visibleTabs) { item in
                         LedgerTab(
@@ -126,7 +174,10 @@ struct ContentView: View {
                             openFolder: { pickingFolder = true },
                             openImportFile: { pickingImportFile = true },
                             openImportDir: { showingImportDirSheet = true },
-                            saveACBRoots: saveACBRoots
+                            saveACBRoots: saveACBRoots,
+                            onPathEmptyChange: { empty in
+                                setTabPushed(!empty, tab: item, sourceID: boundSourceID)
+                            }
                         )
                         .tabItem { Label(item.rawValue, systemImage: item.icon) }
                         .tag(item)
@@ -137,22 +188,81 @@ struct ContentView: View {
                 .id(store.sourceID)
             }
         }
-        .onChange(of: store.sourceID) { _, _ in
+        .onChange(of: store.sourceID) { oldSource, nextSource in
+            LedgerDiagnostics.shared.record("CV.onChange(sourceID) \(oldSource)->\(nextSource) rev=\(store.revision) doc=\(store.document != nil) state=\(store.state.diagnosticTag) snap=\(Self.reqTag(reports.snapshot?.request))")
             statementChartCurrency = nil
             statementBalanceCurrencies = nil
             budgetMonth = nil
             budgetCurrency = nil
+            if pushedTabs.source != nextSource { pushedTabs = (nextSource, []) }
+            reports.prune { $0.scope.source == nextSource }
+            journalBuilder.prune { $0.source == nextSource }
+            budgets.prune { $0.source == nextSource }
             priceUpdateTask?.cancel()
             priceUpdateTask = nil
             priceUpdateSourceID = nil
+        }
+        .onChange(of: statementRequest, initial: true) { oldReq, next in
+            let valid = next != nil && store.document != nil && next?.scope.source == store.sourceID && next?.revision == store.revision
+            LedgerDiagnostics.shared.record("CV.onChange(stmtReq) old=\(Self.reqTag(oldReq)) next=\(Self.reqTag(next)) store=\(store.sourceID):\(store.revision) doc=\(store.document != nil) state=\(store.state.diagnosticTag) tab=\(tab.rawValue) pushed=\(pushedTabs.source):\(pushedTabs.tabs.map(\.rawValue)) valid=\(valid) snap=\(Self.reqTag(reports.snapshot?.request))")
+            guard let next, let document = store.document,
+                  next.scope.source == store.sourceID, next.revision == store.revision else {
+                reports.setTarget(nil, build: nil)
+                return
+            }
+            let scope = next.scope
+            reports.setTarget(next) {
+                LedgerReports.make(
+                    document: document,
+                    period: scope.period,
+                    mode: scope.mode,
+                    filter: next.account,
+                    gainBasis: scope.basis,
+                    acbRoots: scope.acbRoots,
+                    chartCadence: scope.chartCadence,
+                    includeChart: true,
+                    includeJournal: false
+                )
+            }
+        }
+        .onChange(of: journalRequest, initial: true) { _, next in
+            guard let next, let document = store.document,
+                  next.source == store.sourceID, next.revision == store.revision else {
+                journalBuilder.setTarget(nil, build: nil)
+                return
+            }
+            journalBuilder.setTarget(next) {
+                LedgerReports.journal(document: document)
+            }
+        }
+        .onChange(of: budgetRequest, initial: true) { _, next in
+            guard let next, let document = store.document,
+                  next.source == store.sourceID, next.revision == store.revision else {
+                budgets.setTarget(nil, build: nil)
+                return
+            }
+            budgets.setTarget(next) {
+                LedgerBudget.build(document: document, today: next.today, currencyOverride: next.currency)
+            }
+        }
+        .onChange(of: budgets.snapshot?.request, initial: true) { _, _ in
+            guard let snap = budgets.snapshot, snap.request.source == store.sourceID else { return }
+            let report = snap.value
+            if budgetMonth == nil || report.monthsByKey[budgetMonth!] == nil {
+                budgetMonth = report.defaultMonth
+            }
         }
         .background(LedgerStyle.background.ignoresSafeArea())
         .foregroundStyle(LedgerStyle.ink)
         .tint(LedgerStyle.accent)
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: Self.ledgerContentTypes) { result in
             switch result {
-            case .success(let file): Task { await store.connectFile(file) }
-            case .failure(let error): store.errorMessage = error.localizedDescription
+            case .success(let file):
+                LedgerDiagnostics.shared.record("CV.fileImporter success busy=\(store.isBusy) src=\(store.sourceID)")
+                Task { await store.connectFile(file) }
+            case .failure(let error):
+                LedgerDiagnostics.shared.record("CV.fileImporter failure")
+                store.errorMessage = error.localizedDescription
             }
         }
         #if os(iOS)
@@ -161,6 +271,7 @@ struct ContentView: View {
                 isPresented: $pickingFolder,
                 initialDirectory: store.pendingFolderHint
             ) { folder in
+                LedgerDiagnostics.shared.record("CV.folderPicker picked busy=\(store.isBusy) src=\(store.sourceID)")
                 Task { await store.grantFolder(folder) }
             }
             .frame(width: 0, height: 0)
@@ -226,10 +337,14 @@ struct ContentView: View {
             else { await store.restore() }
             consumeSharedInboxIfNeeded()
         }
+        .onChange(of: tab) { oldTab, nextTab in
+            LedgerDiagnostics.shared.record("CV.onChange(tab) \(oldTab.rawValue)->\(nextTab.rawValue) src=\(store.sourceID):\(store.revision) snap=\(Self.reqTag(reports.snapshot?.request)) stmtReq=\(Self.reqTag(statementRequest))")
+        }
         .onChange(of: showBudgetTab) { _, shown in
             if !shown && tab == .budget { tab = .income }
         }
-        .onChange(of: store.revision) { _, _ in
+        .onChange(of: store.revision) { oldRev, newRev in
+            LedgerDiagnostics.shared.record("CV.onChange(rev) \(oldRev)->\(newRev) src=\(store.sourceID) doc=\(store.document != nil) state=\(store.state.diagnosticTag) budget=\(showBudgetTab)")
             if store.document != nil && !showBudgetTab && tab == .budget { tab = .income }
             if store.document != nil, acbSelection?.source != store.sourceID {
                 let saved = acbKey.flatMap { UserDefaults.standard.stringArray(forKey: $0) }
@@ -244,7 +359,8 @@ struct ContentView: View {
         .onChange(of: store.state) { _, state in
             if state == .ready { schedulePriceUpdateIfNeeded() }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { oldPhase, phase in
+            LedgerDiagnostics.shared.record("CV.onChange(scenePhase) \(oldPhase)->\(phase) src=\(store.sourceID):\(store.revision)")
             if phase == .active {
                 today = LedgerDates.calendar.startOfDay(for: .now)
                 consumeSharedInboxIfNeeded()
@@ -340,6 +456,11 @@ struct ContentView: View {
         acbSelection = (store.sourceID, roots)
         if let acbKey { UserDefaults.standard.set(roots.sorted(), forKey: acbKey) }
     }
+
+    private static func reqTag(_ req: ReportRequest?) -> String {
+        guard let req else { return "nil" }
+        return "\(req.scope.source):\(req.revision):\(req.scope.mode.rawValue):\(req.scope.basis.rawValue)"
+    }
 }
 
 private struct ReportScope: Hashable, Sendable {
@@ -369,64 +490,16 @@ private struct AccountRoute: Hashable {
     var focusDate: Date? = nil
 }
 
-private typealias ReportSnapshot = (request: ReportRequest, report: LedgerReport)
-
-@MainActor private final class ReportBuilder {
-    private var job: Task<LedgerReport?, Never>?
-    private var lastUnfiltered: ReportSnapshot?
-
-    func report(for request: ReportRequest, document: LedgerDocument) async -> LedgerReport? {
-        guard !Task.isCancelled else { return nil }
-        if let lastUnfiltered, lastUnfiltered.request == request { return lastUnfiltered.report }
-        let previous = job
-        previous?.cancel()
-        let job = Task.detached(priority: .userInitiated) { () -> LedgerReport? in
-            // A canceled predecessor may still be unwinding. Serialize builds even when
-            // the user switches screens while a report is still being prepared.
-            _ = await previous?.value
-            guard !Task.isCancelled else { return nil }
-            let scope = request.scope
-            return LedgerReports.make(document: document, period: scope.period, mode: scope.mode, filter: request.account,
-                                      gainBasis: scope.basis, acbRoots: scope.acbRoots, chartCadence: scope.chartCadence,
-                                      includeChart: request.account == nil, includeJournal: request.account != nil)
-        }
-        self.job = job
-        let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
-        guard !Task.isCancelled, !job.isCancelled, let report else { return nil }
-        // The unfiltered report backs both Income Statement and Balance Sheet when their queries match.
-        if request.account == nil { lastUnfiltered = (request, report) }
-        return report
-    }
-}
+private typealias ReportBuilder = LedgerAsyncBuilder<ReportRequest, LedgerReport>
+private typealias ReportSnapshot = ReportBuilder.Snapshot
 
 private struct JournalRequest: Hashable, Sendable {
     var source: Int
     var revision: Int
 }
 
-private typealias JournalSnapshot = (request: JournalRequest, days: [LedgerJournalDay])
-
-@MainActor private final class JournalBuilder {
-    private var job: Task<[LedgerJournalDay]?, Never>?
-    private var last: JournalSnapshot?
-
-    func journal(for request: JournalRequest, document: LedgerDocument) async -> [LedgerJournalDay]? {
-        guard !Task.isCancelled else { return nil }
-        if let last, last.request == request { return last.days }
-        let previous = job
-        previous?.cancel()
-        let job = Task.detached(priority: .userInitiated) { () -> [LedgerJournalDay]? in
-            _ = await previous?.value
-            guard !Task.isCancelled else { return nil }
-            return LedgerReports.journal(document: document)
-        }
-        self.job = job
-        let days = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
-        guard !Task.isCancelled, !job.isCancelled, let days else { return nil }
-        last = (request, days)
-        return days
-    }
-}
+private typealias JournalBuilder = LedgerAsyncBuilder<JournalRequest, [LedgerJournalDay]>
+private typealias JournalSnapshot = JournalBuilder.Snapshot
 
 private struct BudgetRequest: Hashable, Sendable {
     var source: Int
@@ -435,29 +508,8 @@ private struct BudgetRequest: Hashable, Sendable {
     var currency: String?
 }
 
-private typealias BudgetSnapshot = (request: BudgetRequest, report: LedgerBudgetReport)
-
-@MainActor private final class BudgetBuilder {
-    private var job: Task<LedgerBudgetReport?, Never>?
-    private var last: BudgetSnapshot?
-
-    func report(for request: BudgetRequest, document: LedgerDocument) async -> LedgerBudgetReport? {
-        guard !Task.isCancelled else { return nil }
-        if let last, last.request == request { return last.report }
-        let previous = job
-        previous?.cancel()
-        let job = Task.detached(priority: .userInitiated) { () -> LedgerBudgetReport? in
-            _ = await previous?.value
-            guard !Task.isCancelled else { return nil }
-            return LedgerBudget.build(document: document, today: request.today, currencyOverride: request.currency)
-        }
-        self.job = job
-        let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
-        guard !Task.isCancelled, !job.isCancelled, let report else { return nil }
-        last = (request, report)
-        return report
-    }
-}
+private typealias BudgetBuilder = LedgerAsyncBuilder<BudgetRequest, LedgerBudgetReport>
+private typealias BudgetSnapshot = BudgetBuilder.Snapshot
 
 private func resolvedPeriod(range: LedgerRange, custom: LedgerPeriod, today: Date, document: LedgerDocument?) -> LedgerPeriod {
     let end = range == .all
@@ -488,6 +540,7 @@ private struct LedgerTab: View {
     let openImportFile: () -> Void
     let openImportDir: () -> Void
     let saveACBRoots: (Set<String>) -> Void
+    let onPathEmptyChange: (Bool) -> Void
 
     private enum Sheet: Identifiable {
         case add(account: String?, source: Int), addBalance(account: String?, source: Int), dates, notices, acbAccounts
@@ -510,9 +563,6 @@ private struct LedgerTab: View {
     }
 
     @State private var path: [AccountRoute] = []
-    @State private var snapshot: ReportSnapshot?
-    @State private var journalSnapshot: JournalSnapshot?
-    @State private var budgetSnapshot: BudgetSnapshot?
     @State private var disclosure: [String: Bool] = [:]
     @State private var sheet: Sheet?
     @State private var journalAnchor: Date?
@@ -537,18 +587,18 @@ private struct LedgerTab: View {
     }
 
     private var presented: ReportSnapshot? {
-        guard snapshot?.request.scope.source == store.sourceID else { return nil }
+        guard let snapshot = reports.snapshot, snapshot.request.scope.source == store.sourceID else { return nil }
         return snapshot
     }
 
     private var presentedJournal: JournalSnapshot? {
-        guard journalSnapshot?.request.source == store.sourceID else { return nil }
-        return journalSnapshot
+        guard let snapshot = journalBuilder.snapshot, snapshot.request.source == store.sourceID else { return nil }
+        return snapshot
     }
 
     private var presentedBudget: BudgetSnapshot? {
-        guard budgetSnapshot?.request.source == store.sourceID else { return nil }
-        return budgetSnapshot
+        guard let snapshot = budgets.snapshot, snapshot.request.source == store.sourceID else { return nil }
+        return snapshot
     }
 
     var body: some View {
@@ -557,7 +607,7 @@ private struct LedgerTab: View {
                 .ledgerNavigationTitle(tab.title)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { sourceMenu }
-                    if tab == .budget, let budgetReport = presentedBudget?.report, budgetReport.isConfigured, !budgetReport.months.isEmpty {
+                    if tab == .budget, let budgetReport = presentedBudget?.value, budgetReport.isConfigured, !budgetReport.months.isEmpty {
                         ToolbarItem(placement: .principal) {
                             BudgetMonthNavControl(
                                 months: budgetReport.months,
@@ -603,27 +653,14 @@ private struct LedgerTab: View {
                 }
         }
         .sheet(item: $sheet, content: sheetView)
-        .task(id: (tab == .income || tab == .balance) && isActive && path.isEmpty ? request : nil) {
-            let request = request
-            guard (tab == .income || tab == .balance), isActive, path.isEmpty, snapshot?.request != request, let document = store.document,
-                  let report = await reports.report(for: request, document: document), !Task.isCancelled, self.request == request else { return }
-            snapshot = (request, report)
+        .onChange(of: path.isEmpty) { _, isEmpty in
+            LedgerDiagnostics.shared.record("TAB[\(tab.rawValue)] onChange(path.isEmpty)=\(isEmpty) src=\(store.sourceID)")
+            onPathEmptyChange(isEmpty)
         }
-        .task(id: tab == .journal && isActive && path.isEmpty ? journalRequest : nil) {
-            let request = journalRequest
-            guard tab == .journal, isActive, path.isEmpty, journalSnapshot?.request != request, let document = store.document,
-                  let days = await journalBuilder.journal(for: request, document: document), !Task.isCancelled, self.journalRequest == request else { return }
-            restoreAnchor(&journalAnchor, days: days)
-            journalSnapshot = (request, days)
-        }
-        .task(id: tab == .budget && isActive && path.isEmpty ? budgetRequest : nil) {
-            let request = budgetRequest
-            guard tab == .budget, isActive, path.isEmpty, budgetSnapshot?.request != request, let document = store.document,
-                  let report = await budgets.report(for: request, document: document), !Task.isCancelled, self.budgetRequest == request else { return }
-            if budgetMonth == nil || report.monthsByKey[budgetMonth!] == nil {
-                budgetMonth = report.defaultMonth
+        .onChange(of: presentedJournal?.request, initial: true) { _, _ in
+            if tab == .journal, let days = presentedJournal?.value {
+                restoreAnchor(&journalAnchor, days: days)
             }
-            budgetSnapshot = (request, report)
         }
     }
 
@@ -634,10 +671,10 @@ private struct LedgerTab: View {
         let hasReport = tab == .budget ? presentedBudget != nil : tab == .journal ? presentedJournal != nil : presented != nil
         let preparing = tab == .budget ? presentedBudget?.request != budgetRequest : tab == .journal ? presentedJournal?.request != journalRequest : presented?.request != request
         let format = tab == .budget
-            ? (presentedBudget?.report.format ?? store.document?.presentation.format ?? .standard)
+            ? (presentedBudget?.value.format ?? store.document?.presentation.format ?? .standard)
             : tab == .journal
             ? (store.document?.presentation.format ?? .standard)
-            : (presented?.report.format ?? .standard)
+            : (presented?.value.format ?? .standard)
 
         let preparingLabel: String = switch tab {
         case .income, .balance: "Preparing report…"
@@ -646,18 +683,26 @@ private struct LedgerTab: View {
         }
 
         return LedgerPage(store: store, hasReport: hasReport, preparing: preparing, preparingLabel: preparingLabel,
-                          refreshable: tab != .budget, opaqueNavBar: tab != .budget, openFolder: openFolder) {
+                          refreshable: tab != .budget, opaqueNavBar: tab != .budget, openFolder: openFolder,
+                          isActiveTab: isActive,
+                          onSlowLoad: { elapsedMs in
+                              let liveSnap = reports.snapshot.map { "\($0.request.scope.source):\($0.request.revision)" } ?? "nil"
+                              let livePres = self.presented.map { "\($0.request.scope.source):\($0.request.revision)" } ?? "nil"
+                              let snapMatchesReq = reports.snapshot?.request == self.request
+                              let detail = "tab=\(tab.rawValue) isActive=\(isActive) src=\(store.sourceID):\(store.revision) state=\(store.state.diagnosticTag) doc=\(store.document != nil) busy=\(store.isBusy) hasReport=\(hasReport) preparing=\(preparing) livePres=\(livePres) liveSnap=\(liveSnap) snapMatchesReq=\(snapMatchesReq) pathEmpty=\(path.isEmpty) mode=\(mode.rawValue) range=\(range.rawValue) rc=(\(reports.diagnosticSummary))"
+                              LedgerDiagnostics.shared.persistSnapshot(reason: "STALL_\(elapsedMs)MS[\(tab.rawValue)]", detail: detail)
+                          }) {
             if tab == .budget {
                 if let presentedBudget, let document = store.document {
                     BudgetSurface(
-                        report: presentedBudget.report,
+                        report: presentedBudget.value,
                         document: document,
                         selectedMonth: $budgetMonth,
                         selectedCurrency: $budgetCurrency,
                         refresh: { await store.refresh() },
                         onEdit: { env, month in
                             guard presentedBudget.request.source == store.sourceID else { return }
-                            sheet = .budgetEdit(env, month, presentedBudget.report, source: presentedBudget.request.source)
+                            sheet = .budgetEdit(env, month, presentedBudget.value, source: presentedBudget.request.source)
                         }
                     )
                 } else {
@@ -672,7 +717,7 @@ private struct LedgerTab: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let presentedJournal, let document = store.document {
                             LedgerRegister(
-                                days: presentedJournal.days,
+                                days: presentedJournal.value,
                                 today: today,
                                 preferredCurrency: document.operatingCurrencies.first ?? "CAD",
                                 bounded: false,
@@ -697,7 +742,7 @@ private struct LedgerTab: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         controlBar
-                        if let presented { statement(presented.report, scope: presented.request.scope) }
+                        if let presented { statement(presented.value, scope: presented.request.scope) }
                         else { openingPanel }
                     }
                     .ledgerReadableColumn()
@@ -1153,7 +1198,7 @@ private struct AccountPage: View {
     }
 
     var body: some View {
-        let report = snapshot?.report
+        let report = snapshot?.value
         let activeScope = snapshot?.request.scope ?? request.scope
         let activePeriod = activeScope.period
         let name = LedgerAccountNames.short(route.path)
@@ -1246,12 +1291,26 @@ private struct AccountPage: View {
         }
         .onChange(of: range) { _, _ in anchor = nil; highlightedTransactionID = nil }
         .onChange(of: custom) { _, _ in anchor = nil; highlightedTransactionID = nil }
-        .task(id: isActive ? request : nil) {
+        .task(id: isActive && route.scope.source == store.sourceID && store.document != nil ? request : nil) {
+            guard isActive, route.scope.source == store.sourceID, let document = store.document else { return }
             let request = request
-            guard isActive, route.scope.source == store.sourceID, snapshot?.request != request, let document = store.document,
-                  let report = await reports.report(for: request, document: document), !Task.isCancelled, self.request == request else { return }
+            guard snapshot?.request != request else { return }
+            let scope = request.scope
+            guard let report = await reports.fetch(for: request, build: {
+                LedgerReports.make(
+                    document: document,
+                    period: scope.period,
+                    mode: scope.mode,
+                    filter: request.account,
+                    gainBasis: scope.basis,
+                    acbRoots: scope.acbRoots,
+                    chartCadence: scope.chartCadence,
+                    includeChart: false,
+                    includeJournal: true
+                )
+            }), !Task.isCancelled, self.request == request else { return }
             restoreAnchor(&anchor, days: report.journal)
-            snapshot = (request, report)
+            snapshot = .init(request: request, value: report)
         }
     }
 
@@ -1311,6 +1370,8 @@ private struct LedgerPage<Content: View>: View {
     var refreshable = true
     var opaqueNavBar = true
     var openFolder: (() -> Void)? = nil
+    var isActiveTab = true
+    var onSlowLoad: ((Int) -> Void)? = nil
     @ViewBuilder var content: Content
     @State private var showLoading = false
 
@@ -1417,6 +1478,10 @@ private struct LedgerPage<Content: View>: View {
             showLoading = false
             guard (try? await Task.sleep(for: LedgerLoadingDelay.threshold)) != nil, !Task.isCancelled else { return }
             showLoading = true
+            guard isActiveTab, let onSlowLoad else { return }
+            onSlowLoad(500)
+            guard (try? await Task.sleep(for: .milliseconds(1500))) != nil, !Task.isCancelled else { return }
+            onSlowLoad(2000)
         }
         #if os(iOS)
         .modifier(LedgerNavBarStyle(opaque: opaqueNavBar))

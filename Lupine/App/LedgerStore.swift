@@ -6,6 +6,18 @@ import OSLog
 final class LedgerStore {
     enum State: Equatable {
         case starting, empty, opening, needsFolderAccess(LedgerFolderRequest), failed(String), ready, stale(String)
+
+        var diagnosticTag: String {
+            switch self {
+            case .starting: "starting"
+            case .empty: "empty"
+            case .opening: "opening"
+            case .needsFolderAccess: "needsFolder"
+            case .failed: "failed"
+            case .ready: "ready"
+            case .stale: "stale"
+            }
+        }
     }
 
     private(set) var document: LedgerDocument?
@@ -57,6 +69,7 @@ final class LedgerStore {
     @ObservationIgnored private var selected: LedgerFiles.Location?
     @ObservationIgnored private var rememberSelection = false
     @ObservationIgnored private var started = false
+    @ObservationIgnored var onDiagnosticEvent: ((String) -> Void)?
     private static let folderBookmarkKey = "lupine.folder-bookmark"
     private static let fileBookmarkKey = "lupine.file-bookmark"
     private static let rootPathKey = "lupine.root-path"
@@ -111,6 +124,7 @@ final class LedgerStore {
     }
 
     func connectFile(_ file: URL, remember: Bool = true) async {
+        onDiagnosticEvent?("Store.connectFile busy=\(isBusy) hasFolder=\(location?.hasFolderAccess ?? false) src=\(sourceID)")
         guard !isBusy else { return }
         if case .folder(let currentFolder, _) = location,
            let rel = LedgerFiles.relativePath(of: file, inside: currentFolder) {
@@ -121,6 +135,7 @@ final class LedgerStore {
     }
 
     func grantFolder(_ folder: URL, remember: Bool = true) async {
+        onDiagnosticEvent?("Store.grantFolder busy=\(isBusy) hasPending=\(pendingFile != nil) src=\(sourceID)")
         guard !isBusy else { return }
         guard let targetFile = pendingFile ?? rootFile else {
             await connect(folder, remember: remember)
@@ -156,7 +171,9 @@ final class LedgerStore {
     // Every operation owns the busy guard until its detached work completes. Cancellation of a
     // SwiftUI caller does not cancel the underlying read/write or strand the store in .opening.
     private func open(_ target: LedgerFiles.Location, remember: Bool, pendingGrantFor: URL? = nil) async {
-        if selected?.storageKey != target.storageKey {
+        let sameKey = selected?.storageKey == target.storageKey
+        let kind = target.hasFolderAccess ? "folder" : "file"
+        if !sameKey {
             clearSource()
         }
         // Foundation's security scope belongs to the original URL, not its normalized copy.
@@ -172,18 +189,24 @@ final class LedgerStore {
         errorMessage = nil
         let previous = snapshot
         let operations = operations
+        let openStart = ProcessInfo.processInfo.systemUptime
+        onDiagnosticEvent?("Store.open start kind=\(kind) sameKey=\(sameKey) hadPrev=\(previous != nil) src=\(sourceID) rev=\(revision)")
         do {
             let (loaded, bookmark) = try await Task.detached(priority: .userInitiated) {
                 let loaded = try operations.load(target, previous)
                 return (loaded, shouldRemember ? try? operations.bookmark(target.accessURL) : nil)
             }.value
-            if snapshot?.fingerprint != loaded.fingerprint { publish(loaded.document) }
+            let durMs = Int((ProcessInfo.processInfo.systemUptime - openStart) * 1000)
+            let docWasNil = document == nil
+            let fpChanged = snapshot?.fingerprint != loaded.fingerprint
+            if docWasNil || fpChanged { publish(loaded.document) }
             snapshot = loaded
             location = target
             storageKey = target.storageKey
             pendingFile = nil
             pendingFolderRequest = nil
             state = .ready
+            onDiagnosticEvent?("Store.open ready kind=\(kind) durMs=\(durMs) docWasNil=\(docWasNil) fpChanged=\(fpChanged) env=\(loaded.document.budget.hasEnvelopeDirectives) src=\(sourceID) rev=\(revision)")
             if shouldRemember {
                 if let bookmark {
                     switch target {
@@ -204,10 +227,13 @@ final class LedgerStore {
                 }
             }
         } catch let needsFolder as LedgerNeedsFolderAccessError {
+            let durMs = Int((ProcessInfo.processInfo.systemUptime - openStart) * 1000)
             pendingFile = needsFolder.file
             pendingFolderRequest = needsFolder.request
             state = .needsFolderAccess(needsFolder.request)
+            onDiagnosticEvent?("Store.open needsFolder durMs=\(durMs) src=\(sourceID) rev=\(revision)")
         } catch let access as LedgerAccessError where access.isOutsideFolder && pendingGrantFor != nil {
+            let durMs = Int((ProcessInfo.processInfo.systemUptime - openStart) * 1000)
             let file = pendingGrantFor!
             let previous = pendingFolderRequest
             let targetFolder: URL
@@ -232,8 +258,11 @@ final class LedgerStore {
             pendingFile = file
             pendingFolderRequest = request
             state = .needsFolderAccess(request)
+            onDiagnosticEvent?("Store.open outsideFolder durMs=\(durMs) src=\(sourceID) rev=\(revision)")
         } catch {
+            let durMs = Int((ProcessInfo.processInfo.systemUptime - openStart) * 1000)
             fail(error)
+            onDiagnosticEvent?("Store.open error durMs=\(durMs) state=\(state.diagnosticTag) src=\(sourceID) rev=\(revision)")
         }
     }
 
@@ -261,6 +290,7 @@ final class LedgerStore {
     }
 
     func disconnect() {
+        onDiagnosticEvent?("Store.disconnect busy=\(isBusy) src=\(sourceID) rev=\(revision)")
         guard !isBusy else { return }
         started = true
         defaults.removeObject(forKey: Self.folderBookmarkKey)

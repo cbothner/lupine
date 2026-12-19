@@ -30,6 +30,8 @@ struct StoreChecks {
         try await realFiles(defaults: defaults, folder: folder, workspace: workspace)
         try await delayedWork(defaults: defaults, folder: folder, workspace: workspace)
         try await customPrimaryFile(defaults: defaults, workspace: workspace)
+        try await reportCoordinator()
+        try diagnosticsLog(workspace: workspace)
     }
 
     static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
@@ -478,6 +480,185 @@ struct StoreChecks {
         try check(legacyStore.state == .ready && legacyStore.document?.root == "ledger.beancount",
                   "legacy folder bookmark defaults to ledger.beancount")
     }
+
+    @MainActor static func reportCoordinator() async throws {
+        struct Key: Hashable, Sendable {
+            var source: Int
+            var revision: Int
+            var account: String? = nil
+        }
+
+        // 1. Concurrent waiters for the same request share one build; cancelling a dying waiter
+        //    must never cancel the build or strand the live waiter with nil.
+        let shared = LedgerAsyncBuilder<Key, String> { $0.account == nil }
+        let sharedGate = ReadGate()
+        let sharedBuilds = AtomicCounter()
+        let key1 = Key(source: 1, revision: 1)
+        let dying = Task {
+            await shared.fetch(for: key1) {
+                sharedBuilds.increment()
+                sharedGate.blockFirstRead()
+                return "report-1"
+            }
+        }
+        await sharedGate.waitUntilBlocked()
+        let live = Task {
+            await shared.fetch(for: key1) {
+                sharedBuilds.increment()
+                return "report-1-duplicate"
+            }
+        }
+        // Let the live waiter register on the shared in-flight job before cancelling the dying waiter.
+        await Task.yield()
+        dying.cancel()
+        await Task.yield()
+        sharedGate.release()
+        let dyingResult = await dying.value
+        let liveResult = await live.value
+        try check(dyingResult == nil, "cancelled waiter returns nil")
+        try check(liveResult == "report-1", "live waiter still receives shared report after dying waiter cancels")
+        try check(sharedBuilds.get() == 1, "shared in-flight request executes exactly once")
+
+        // 2. Cancelling the sole waiter cancels the detached build task.
+        let solo = LedgerAsyncBuilder<Key, String>()
+        let soloGate = ReadGate()
+        let sawCancel = AtomicFlag()
+        let key2 = Key(source: 1, revision: 2)
+        let soloTask = Task {
+            await solo.fetch(for: key2) {
+                soloGate.blockFirstRead()
+                if Task.isCancelled { sawCancel.set(true) }
+                return "solo"
+            }
+        }
+        await soloGate.waitUntilBlocked()
+        soloTask.cancel()
+        await Task.yield()
+        soloGate.release()
+        let soloResult = await soloTask.value
+        try check(soloResult == nil && sawCancel.get(), "cancelling last waiter propagates cancellation to detached work")
+
+        // 3. Competing distinct uncancelled callers serialize cleanly without returning nil to either.
+        let serial = LedgerAsyncBuilder<Key, String> { $0.account == nil }
+        let gateA = ReadGate()
+        let inFlight = AtomicCounter()
+        let maxConcurrent = AtomicCounter()
+        let keyA = Key(source: 1, revision: 1, account: "Assets:A")
+        let keyB = Key(source: 1, revision: 1, account: "Assets:B")
+        let taskA = Task {
+            await serial.fetch(for: keyA) {
+                let current = inFlight.increment()
+                maxConcurrent.recordMax(current)
+                gateA.blockFirstRead()
+                inFlight.decrement()
+                return "A"
+            }
+        }
+        await gateA.waitUntilBlocked()
+        let taskB = Task {
+            await serial.fetch(for: keyB) {
+                let current = inFlight.increment()
+                maxConcurrent.recordMax(current)
+                inFlight.decrement()
+                return "B"
+            }
+        }
+        await Task.yield()
+        gateA.release()
+        let resA = await taskA.value
+        let resB = await taskB.value
+        try check(resA == "A" && resB == "B", "competing uncancelled callers both succeed without losing a race")
+        try check(maxConcurrent.get() == 1, "background builds remain strictly serialized")
+
+        // 4. setTarget drives observable snapshot, caches unfiltered reports, cancels obsolete targets,
+        //    retains same-source snapshots on nil target, and prunes older sources order-independently.
+        let driver = LedgerAsyncBuilder<Key, String> { $0.account == nil }
+        let gate1 = ReadGate()
+        let targetBuilds = AtomicCounter()
+        let req1 = Key(source: 1, revision: 1)
+        let req2 = Key(source: 2, revision: 2)
+
+        driver.setTarget(req1) {
+            targetBuilds.increment()
+            gate1.blockFirstRead()
+            return "s1-r1"
+        }
+        await gate1.waitUntilBlocked()
+        // Fast source switch where setTarget(req2) fires BEFORE prune(keeping: source == 2).
+        driver.setTarget(req2) {
+            targetBuilds.increment()
+            return "s2-r2"
+        }
+        driver.prune { $0.source == 2 }
+        gate1.release()
+        try await waitForCondition { driver.snapshot?.request == req2 }
+        try check(driver.snapshot?.value == "s2-r2", "prune after setTarget preserves the new source's target and publishes snapshot")
+
+        // Clearing target retains the same-source snapshot and re-selecting hits cache with zero rebuild.
+        let buildsBeforeClear = targetBuilds.get()
+        driver.setTarget(nil, build: nil)
+        try check(driver.snapshot?.request == req2 && driver.snapshot?.value == "s2-r2", "nil target retains same-source snapshot")
+        driver.setTarget(req2) {
+            targetBuilds.increment()
+            return "unexpected-rebuild"
+        }
+        try check(driver.snapshot?.value == "s2-r2" && targetBuilds.get() == buildsBeforeClear, "re-selecting cached target reuses snapshot without rebuild")
+
+        // Rapid toggle req3 -> nil -> req3 while in flight still delivers req3 cleanly.
+        let gate3 = ReadGate()
+        let req3 = Key(source: 2, revision: 3)
+        driver.setTarget(req3) {
+            gate3.blockFirstRead()
+            return "s2-r3-first"
+        }
+        await gate3.waitUntilBlocked()
+        driver.setTarget(nil, build: nil)
+        driver.setTarget(req3) {
+            return "s2-r3-second"
+        }
+        gate3.release()
+        try await waitForCondition { driver.snapshot?.request == req3 }
+        try check(driver.snapshot?.value == "s2-r3-second", "rapid cancel-and-retarget completes and publishes latest target")
+    }
+
+    static func diagnosticsLog(workspace: URL) throws {
+        let logURL = workspace.appendingPathComponent("diag/diagnostics.log")
+        let diag = LedgerDiagnostics(fileURL: logURL, maxEntries: 4, maxBytes: 1200, trimToBytes: 700)
+
+        // Normal recording stays purely in memory with zero disk writes.
+        for i in 1...6 {
+            diag.record("event-\(i)")
+        }
+        diag.flushForTesting()
+        try check(!FileManager.default.fileExists(atPath: logURL.path), "normal record calls do not write to disk")
+
+        // Persisting a stall snapshot writes the bounded ring buffer and opens the follow-up window.
+        diag.persistSnapshot(reason: "STALL_500MS[Income]", detail: "src=3:3 hasReport=false", recoveryWindowSeconds: 10)
+        diag.record("CV.onChange(tab) Income->Balance")
+        diag.flushForTesting()
+
+        let text = try String(contentsOf: logURL, encoding: .utf8)
+        try check(!text.contains("event-1") && !text.contains("event-2"), "ring buffer caps old entries")
+        try check(text.contains("event-6") && text.contains("STALL_500MS[Income]"), "persisted dump contains recent events and stall snapshot")
+        try check(text.contains("[FOLLOWUP]") && text.contains("Income->Balance"), "recovery window persists follow-up tab switches")
+
+        // Repeated dumps trim cleanly to stay bounded on disk.
+        for i in 1...10 {
+            diag.persistSnapshot(reason: "STALL_\(i)", detail: String(repeating: "x", count: 160), recoveryWindowSeconds: 0)
+        }
+        diag.flushForTesting()
+        let attrs = try FileManager.default.attributesOfItem(atPath: logURL.path)
+        let size = (attrs[.size] as? Int) ?? 0
+        try check(size > 0 && size <= 1200, "diagnostics log trims to stay within maxBytes (got \(size))")
+    }
+
+    @MainActor private static func waitForCondition(_ predicate: @MainActor () -> Bool, file: StaticString = #fileID, line: UInt = #line) async throws {
+        for _ in 0..<200 {
+            if predicate() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        throw LedgerFileError("Timed out waiting for coordinator condition (\(file):\(line))")
+    }
 }
 
 /// A one-shot synchronous worker gate with an async arrival signal: no sleeps or timing guesses.
@@ -526,6 +707,41 @@ private final class AtomicFlag: @unchecked Sendable {
     func set(_ next: Bool) {
         lock.lock()
         value = next
+        lock.unlock()
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        value += 1
+        let next = value
+        lock.unlock()
+        return next
+    }
+
+    @discardableResult
+    func decrement() -> Int {
+        lock.lock()
+        value -= 1
+        let next = value
+        lock.unlock()
+        return next
+    }
+
+    func recordMax(_ candidate: Int) {
+        lock.lock()
+        if candidate > value { value = candidate }
         lock.unlock()
     }
 }
