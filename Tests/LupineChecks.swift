@@ -99,9 +99,50 @@ struct LupineChecks {
 
     static func parsing() throws {
         try check(LedgerDates.parse("2024-02-29") != nil && LedgerDates.parse("2025-02-29") == nil, "calendar dates")
+        try check(LedgerDates.parse("2000-02-29") != nil && LedgerDates.parse("1900-02-29") == nil &&
+                  LedgerDates.parse("0000-01-01") == nil && LedgerDates.parse("2024-04-31") == nil &&
+                  LedgerDates.parse("2024-1-01") == nil, "leap year and invalid dates")
+        for sample in ["1970-01-01", "1999-12-31", "2024-03-10", "2024-11-03", "2026-06-15", "2040-02-29"] {
+            let parsed = try require(LedgerDates.parse(sample), "parse \(sample)")
+            let comps = sample.split(separator: "-").map { Int($0)! }
+            let calDate = LedgerDates.calendar.date(from: DateComponents(year: comps[0], month: comps[1], day: comps[2]))!
+            try check(parsed == calDate && LedgerDates.iso(parsed) == sample &&
+                      LedgerYearMonth(parsed) == LedgerYearMonth(year: comps[0], month: comps[1]),
+                      "fast date matches Calendar for \(sample)")
+        }
         try check(Beancount.decimal("-(3.50 + 1) * 2") == -9, "amount expressions")
         try check(Beancount.decimal("1,205.38") == Decimal(string: "1205.38"), "grouped decimals")
+        try check(Beancount.decimal(".5") == Decimal(string: "0.5") &&
+                  Beancount.decimal("10.") == 10 &&
+                  Beancount.decimal("-0.00") == 0 &&
+                  Beancount.decimal("1,234,567.89") == Decimal(string: "1234567.89") &&
+                  Beancount.decimal("10000000000000000000") == Decimal(string: "10000000000000000000") &&
+                  Beancount.decimal("30.38513487516883442987118971") == Decimal(string: "30.38513487516883442987118971") &&
+                  Beancount.decimal("1,23") == nil &&
+                  Beancount.decimal("1234,567") == nil &&
+                  Beancount.decimal("1,2345") == nil &&
+                  Beancount.decimal(".") == nil, "fast decimal edge cases and invalid groupings")
         try check(Beancount.decimal("3 / 0") == nil && Beancount.decimal("1.2abc") == nil, "invalid expressions")
+        try check(Beancount.validAccount("Assets:Épargne") && Beancount.validAccount("Expenses:Café") &&
+                  !Beancount.validAccount("assets:Cash") && !Beancount.validAccount("Assets:"), "Unicode and ASCII account validation")
+        var sum = FastDecimalSum()
+        sum.add(Decimal(string: "10.50")!)
+        sum.add(Decimal(string: "0.000241")!)
+        sum.add(Decimal(string: "5000000000.25")!)
+        sum.addNegated(Decimal(string: "5000000010.750241")!)
+        try check(sum.isExactZero && sum.decimalValue == 0, "FastDecimalSum mixes cents, high precision, and large values losslessly")
+        // Verify LedgerMath.booked matches 28-digit half-even rounding for 26..38-digit decimals (_length 6, 7, 8).
+        for (raw, expected) in [
+            ("12345678901234567890123456", "12345678901234567890123456"),
+            ("1234567890123456789012345678", "1234567890123456789012345678"),
+            ("1.2345678901234567890123456785", "1.234567890123456789012345678"),
+            ("1.2345678901234567890123456795", "1.23456789012345678901234568"),
+            ("30.38513487516883442987118971234567", "30.38513487516883442987118971")
+        ] {
+            let input = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX"))!
+            let want = Decimal(string: expected, locale: Locale(identifier: "en_US_POSIX"))!
+            try check(LedgerMath.booked(input) == want, "LedgerMath.booked(\(raw))")
+        }
         let source = """
             2024-01-02 ! "\(escapeExample)" "Description; with semicolon" #trip ^booking ; comment
               Assets:Broker  2.5 FUND {{1,205.00 CAD, 2023-12-31, "LOT,1"}}
@@ -116,6 +157,10 @@ struct LupineChecks {
               Expenses:Food  6 USD
               Assets:Cash  CAD
               Assets:Bank  USD
+
+            2024-01-05 * "Café" "Épargne"
+              Assets:Épargne  12.50 CAD
+              Expenses:Café  -12.50 CAD
             """
         var parsed = Beancount.parse(Data(source.utf8), path: "ledger.beancount")
         LedgerBooking.finish(&parsed.document, checks: parsed.checks, method: parsed.booking)
@@ -124,7 +169,8 @@ struct LupineChecks {
         try check(trade?.payee == #"A "Coffee"; B"# && trade?.tags == ["#trip", "^booking"], "quoted header and tags")
         try check(trade?.postings.first?.positions.first?.cost?.label == "LOT,1", "quoted lot label")
         try check(trade?.postings.last?.units?.number == -1205, "total cost and inferred amount")
-        try check(parsed.document.transactions.last?.postings.last?.units?.number == -6, "multi-currency inference")
+        try check(parsed.document.transactions[2].postings.last?.units?.number == -6, "multi-currency inference")
+        try check(parsed.document.transactions.last?.postings.first?.account == "Assets:Épargne", "Unicode posting account")
     }
 
     static let escapeExample = #"A \"Coffee\"; B"#

@@ -25,10 +25,21 @@ final class LedgerStore {
         var load: @Sendable (URL, LedgerFiles.Snapshot?) throws -> LedgerFiles.Snapshot = {
             try LedgerFiles.loadComplete(folder: $0, previous: $1)
         }
+        fileprivate var usesDefaultSave = true
         var save: @Sendable (LedgerFiles.Change, URL, LedgerDocument) throws -> LedgerFiles.Snapshot = {
             try LedgerFiles.saveComplete($0, in: $1, document: $2)
+        } {
+            didSet { usesDefaultSave = false }
         }
         var sample: @Sendable () -> Data = { SampleLedger.text(today: LedgerDates.calendar.startOfDay(for: .now)) }
+
+        func performSave(_ change: LedgerFiles.Change, in folder: URL, document: LedgerDocument,
+                         previous: LedgerFiles.Snapshot?) throws -> LedgerFiles.Snapshot {
+            if usesDefaultSave {
+                return try LedgerFiles.saveComplete(change, in: folder, document: document, previous: previous)
+            }
+            return try save(change, folder, document)
+        }
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -191,9 +202,10 @@ final class LedgerStore {
                 } else {
                     effectiveChange = change
                 }
-                let save = operations.save
+                let operations = operations
+                let previous = snapshot
                 let loaded = try await Task.detached(priority: .userInitiated) {
-                    try save(effectiveChange, folder, before)
+                    try operations.performSave(effectiveChange, in: folder, document: before, previous: previous)
                 }.value
                 snapshot = loaded
                 publish(loaded.document)
@@ -222,12 +234,13 @@ final class LedgerStore {
             LedgerPriceUpdater.logger.warning("Skipped silent price write: store not ready or source changed")
             return false
         }
-        let beforeFingerprint = snapshot?.fingerprint
-        let save = operations.save
+        let beforeSnapshot = snapshot
+        let beforeFingerprint = beforeSnapshot?.fingerprint
+        let operations = operations
         do {
             LedgerPriceUpdater.logger.notice("Appending \(lines.count) price lines to \(path, privacy: .public)")
             let loaded = try await Task.detached(priority: .utility) {
-                try save(.appendPrices(path: path, lines: lines), folder, before)
+                try operations.performSave(.appendPrices(path: path, lines: lines), in: folder, document: before, previous: beforeSnapshot)
             }.value
             guard sourceID == expectedSourceID else { return false }
             let changed = snapshot?.fingerprint != loaded.fingerprint

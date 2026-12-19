@@ -169,7 +169,7 @@ enum LedgerBudget {
             AnchorRegex(mapping.pattern).map { ($0, mapping.account) }
         }
 
-        var prices = LedgerPriceBook(prices: document.prices, operating: operating)
+        var prices = LedgerPriceBook(document: document, operating: operating)
         var errors: [String] = []
 
         // Per-month income & per-envelope state
@@ -210,11 +210,42 @@ enum LedgerBudget {
         var rawScheduled: [String: [LedgerYearMonth: (count: Int, totals: LedgerTotals)]] = [:]
         var txByEnvelopeMonth: [String: [LedgerYearMonth: [(tx: LedgerTransaction, raw: LedgerTotals)]]] = [:]
 
+        // Cache per-account regex classification so each unique account is matched once instead of per posting.
+        struct AccountClassification {
+            let isBudget: Bool
+            let mappedTarget: String
+            let finalAccount: String? // nil means skip (on-budget leg)
+        }
+        var accountClassCache: [String: AccountClassification] = [:]
+        accountClassCache.reserveCapacity(document.accounts.count + 8)
+
+        @inline(__always)
+        func classify(_ account: String) -> AccountClassification {
+            if let cached = accountClassCache[account] { return cached }
+            let isBudget = matchesAny(account, budgetRegexes)
+            var target = account
+            for (regex, dest) in mappingPairs where regex.matches(target) {
+                target = dest
+                break
+            }
+            let finalAccount: String?
+            if matchesAny(target, ignoreRegexes) || matchesAny(target, incomeRegexes) {
+                finalAccount = "Income"
+            } else if isBudget {
+                finalAccount = nil
+            } else {
+                finalAccount = target
+            }
+            let info = AccountClassification(isBudget: isBudget, mappedTarget: target, finalAccount: finalAccount)
+            accountClassCache[account] = info
+            return info
+        }
+
         for tx in document.transactions {
             if tx.date < rangeStart {
                 if includeStartingBalance {
-                    for posting in tx.postings where matchesAny(posting.account, budgetRegexes) {
-                        for position in posting.positions {
+                    for posting in tx.postings where classify(posting.account).isBudget {
+                        posting.forEachPosition { position in
                             startingBalance.add(position.units)
                         }
                     }
@@ -223,7 +254,7 @@ enum LedgerBudget {
             }
             if tx.date > rangeEnd { break }
 
-            let containsBudgetAccount = tx.postings.contains { matchesAny($0.account, budgetRegexes) }
+            let containsBudgetAccount = tx.postings.contains { classify($0.account).isBudget }
             guard containsBudgetAccount else { continue }
 
             let month = LedgerYearMonth(tx.date)
@@ -231,51 +262,39 @@ enum LedgerBudget {
             var txEnvelopeOrder: [String] = []
 
             for posting in tx.postings {
-                var target = posting.account
-                var matchedMapping = false
-                for (regex, dest) in mappingPairs where regex.matches(target) {
-                    mappedAccounts[dest, default: []].insert(posting.account)
-                    target = dest
-                    matchedMapping = true
-                    break
-                }
-                if !matchedMapping {
-                    mappedAccounts[target, default: []].insert(posting.account)
-                }
+                let info = classify(posting.account)
+                mappedAccounts[info.mappedTarget, default: []].insert(posting.account)
+
+                guard let finalAccount = info.finalAccount else { continue }
 
                 // Inline FX price conversion when posting currency is not in operating currencies
                 // and posting has an explicit @ / @@ price in an operating currency.
-                let unitsList: [LedgerAmount]
+                let inlineFX: LedgerAmount?
                 if let units = posting.units,
                    !operating.contains(units.currency),
                    let price = posting.price,
                    operating.contains(price.currency) {
-                    let convertedNumber: Decimal
-                    if posting.totalPrice {
-                        convertedNumber = units.number < 0 ? -price.number : price.number
-                    } else {
-                        convertedNumber = units.number * price.number
-                    }
-                    unitsList = [.init(number: convertedNumber, currency: primary)]
+                    let convertedNumber: Decimal = posting.totalPrice
+                        ? (units.number < 0 ? -price.number : price.number)
+                        : (units.number * price.number)
+                    inlineFX = .init(number: convertedNumber, currency: primary)
                 } else {
-                    unitsList = posting.positions.map(\.units)
+                    inlineFX = nil
                 }
 
-                let finalAccount: String
-                if matchesAny(target, ignoreRegexes) {
-                    finalAccount = "Income"
-                } else if matchesAny(target, incomeRegexes) {
-                    finalAccount = "Income"
-                } else if matchesAny(posting.account, budgetRegexes) {
-                    continue
-                } else {
-                    finalAccount = target
+                @inline(__always)
+                func forEachAmount(_ body: (LedgerAmount) -> Void) {
+                    if let inlineFX {
+                        body(inlineFX)
+                    } else {
+                        posting.forEachPosition { body($0.units) }
+                    }
                 }
 
                 if tx.flag == "X" && finalAccount != "Income" {
                     var entry = rawScheduled[finalAccount, default: [:]][month] ?? (0, LedgerTotals())
                     entry.count += 1
-                    for amount in unitsList { entry.totals.add(amount) }
+                    forEachAmount { entry.totals.add($0) }
                     rawScheduled[finalAccount, default: [:]][month] = entry
                 }
 
@@ -284,14 +303,10 @@ enum LedgerBudget {
                         txEnvelopeOrder.append(finalAccount)
                         txEnvelopeRaw[finalAccount] = LedgerTotals()
                     }
-                    for amount in unitsList {
-                        txEnvelopeRaw[finalAccount]?.add(amount)
-                    }
+                    forEachAmount { txEnvelopeRaw[finalAccount]?.add($0) }
                 }
 
-                for amount in unitsList {
-                    rawBalances[finalAccount, default: [:]][month, default: .init()].add(amount)
-                }
+                forEachAmount { rawBalances[finalAccount, default: [:]][month, default: .init()].add($0) }
             }
 
             for envAccount in txEnvelopeOrder {

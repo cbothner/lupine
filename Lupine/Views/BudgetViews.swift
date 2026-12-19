@@ -779,7 +779,7 @@ struct BudgetAllocationSheet: View {
         case .fixed:
             guard let value = parsedFixedNumber else { return 0 }
             if currency == report.primaryCurrency { return value }
-            var book = LedgerPriceBook(prices: document.prices, operating: report.operatingCurrencies)
+            var book = LedgerPriceBook(document: document, operating: report.operatingCurrencies)
             if let rate = book.rate(currency, report.primaryCurrency, on: month.month.lastDay) {
                 return value * rate
             }

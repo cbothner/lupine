@@ -91,11 +91,20 @@ enum LedgerPriceUpdater {
             var costCurrency: String?
         }
         var balances: [HoldingKey: Decimal] = [:]
+        var categories: [String: LedgerCategory?] = [:]
+        categories.reserveCapacity(document.accounts.count)
         for tx in document.transactions where tx.date <= day {
             for post in tx.postings {
-                let category = document.category(of: post.account)
+                let category: LedgerCategory?
+                if let cached = categories[post.account] {
+                    category = cached
+                } else {
+                    let resolved = document.category(of: post.account)
+                    categories[post.account] = resolved
+                    category = resolved
+                }
                 guard category == .assets || category == .liabilities else { continue }
-                for position in post.positions {
+                post.forEachPosition { position in
                     let key = HoldingKey(commodity: position.units.currency, costCurrency: position.cost?.rate.currency)
                     balances[key, default: 0] += position.units.number
                 }

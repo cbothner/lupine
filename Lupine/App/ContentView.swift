@@ -316,7 +316,7 @@ private typealias ReportSnapshot = (request: ReportRequest, report: LedgerReport
             let scope = request.scope
             return LedgerReports.make(document: document, period: scope.period, mode: scope.mode, filter: request.account,
                                       gainBasis: scope.basis, acbRoots: scope.acbRoots, chartCadence: scope.chartCadence,
-                                      includeChart: request.account == nil)
+                                      includeChart: request.account == nil, includeJournal: request.account != nil)
         }
         self.job = job
         let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }

@@ -202,6 +202,31 @@ struct StoreChecks {
         await store.retry()
         try check(store.state == .ready && store.folder == missing && store.sourceID == failedID, "retry failed selected URL without another source switch")
         store.disconnect()
+
+        // Diamond include DFS order, partial-file cache reuse, and invalid UTF-8 rejection.
+        let diamond = workspace.appendingPathComponent("diamond")
+        try FileManager.default.createDirectory(at: diamond, withIntermediateDirectories: true)
+        try Data("""
+            2024-01-01 open Assets:Test
+            2024-01-01 open Expenses:Test
+            include "a.bean"
+            include "b.bean"
+            """.utf8).write(to: diamond.appendingPathComponent("ledger.beancount"))
+        try Data("include \"b.bean\"\n\(transaction)\n".utf8).write(to: diamond.appendingPathComponent("a.bean"))
+        try Data(transaction.replacingOccurrences(of: "2025-01-02", with: "2025-01-01").utf8).write(to: diamond.appendingPathComponent("b.bean"))
+        let diamondStore = LedgerStore(defaults: defaults)
+        await diamondStore.connect(diamond, remember: false)
+        try check(diamondStore.document?.files == ["ledger.beancount", "a.bean", "b.bean"] &&
+                  diamondStore.document?.transactions.count == 2, "diamond include preserves exact DFS order")
+        let dRev = diamondStore.revision
+        await diamondStore.refresh()
+        try check(diamondStore.revision == dRev, "unchanged multi-file refresh reuses snapshot")
+        try await diamondStore.save(.append(path: "b.bean", text: transaction.replacingOccurrences(of: "2025-01-02", with: "2025-01-03")))
+        try check(diamondStore.document?.transactions.count == 3 && diamondStore.revision == dRev + 1, "incremental save with cached unchanged files publishes")
+        try Data([0xFF, 0xFE, 0x00]).write(to: diamond.appendingPathComponent("b.bean"))
+        await diamondStore.refresh()
+        guard case .stale = diamondStore.state else { throw LedgerFileError("Expected stale on invalid UTF-8 file") }
+        diamondStore.disconnect()
     }
 
     @MainActor static func delayedWork(defaults: UserDefaults, folder: URL, workspace: URL) async throws {

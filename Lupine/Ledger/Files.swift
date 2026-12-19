@@ -17,10 +17,17 @@ struct LedgerAccessError: LocalizedError, Sendable {
 }
 
 enum LedgerFiles {
+    fileprivate struct CachedFile: Sendable {
+        let hash: Data
+        let result: LedgerParseResult
+    }
+
     struct Snapshot: Sendable {
         let document: LedgerDocument
         // In-memory only: content digests, not timestamps; no extra copy of private source bytes.
         let fingerprint: [String: Data]
+        fileprivate let fileOrder: [String]
+        fileprivate let parsedFiles: [String: CachedFile]
     }
 
     enum Change: Sendable {
@@ -88,27 +95,27 @@ enum LedgerFiles {
         try saveSnapshot(change, in: folder, document: document, requireComplete: false).document
     }
 
-    static func saveComplete(_ change: Change, in folder: URL, document: LedgerDocument) throws -> Snapshot {
-        try saveSnapshot(change, in: folder, document: document, requireComplete: true)
+    static func saveComplete(_ change: Change, in folder: URL, document: LedgerDocument, previous: Snapshot? = nil) throws -> Snapshot {
+        try saveSnapshot(change, in: folder, document: document, requireComplete: true, previous: previous)
     }
 
     private static func saveSnapshot(_ change: Change, in folder: URL, document: LedgerDocument,
-                                     requireComplete: Bool) throws -> Snapshot {
+                                     requireComplete: Bool, previous: Snapshot? = nil) throws -> Snapshot {
         try withAccess(to: folder) {
             if case .editBudget(let edit, let expectedHash) = change {
-                return try saveBudget(edit, expectedHash: expectedHash, in: folder, document: document, requireComplete: requireComplete)
+                return try saveBudget(edit, expectedHash: expectedHash, in: folder, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .appendPrices(let path, let lines) = change {
-                return try savePrices(path: path, lines: lines, in: folder, document: document, requireComplete: requireComplete)
+                return try savePrices(path: path, lines: lines, in: folder, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .appendEntries(let path, let entries) = change {
-                return try saveAppendedEntries(path: path, entries: entries, in: folder, document: document, requireComplete: requireComplete)
+                return try saveAppendedEntries(path: path, entries: entries, in: folder, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .appendBalance(let path, let text) = change {
-                return try saveBalanceAssertion(path: path, text: text, in: folder, document: document, requireComplete: requireComplete)
+                return try saveBalanceAssertion(path: path, text: text, in: folder, document: document, requireComplete: requireComplete, previous: previous)
             }
             if case .delete(let source) = change {
-                return try deleteTransaction(source: source, in: folder, document: document, requireComplete: requireComplete)
+                return try deleteTransaction(source: source, in: folder, document: document, requireComplete: requireComplete, previous: previous)
             }
             let path: String
             let text: String
@@ -132,7 +139,7 @@ enum LedgerFiles {
             let output: Data
             let line: Int
             if let original {
-                guard original.bytes.upperBound <= snapshot.count, snapshot.subdata(in: original.bytes) == original.original else {
+                guard original.bytes.upperBound <= snapshot.count, snapshot[original.bytes] == original.original else {
                     throw LedgerFileError("The transaction changed on disk. Reload the ledger and open it again.")
                 }
                 let newline = original.original.suffix(2) == Data([13, 10]) ? "\r\n" : "\n"
@@ -152,7 +159,7 @@ enum LedgerFiles {
             }
             // Book the candidate against the live ledger, not an isolated entry: omitted amounts
             // and lot reductions depend on the surrounding source files.
-            let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+            let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
             let candidate = loaded.document
             if let issue = candidate.notices.first(where: { $0.path == path && $0.line == line }) {
                 throw LedgerFileError(issue.message.replacingOccurrences(of: "; transaction omitted", with: ""))
@@ -167,7 +174,7 @@ enum LedgerFiles {
     }
 
     static func removingSourceRange(_ source: LedgerSource, from snapshot: Data) throws -> Data {
-        guard source.bytes.upperBound <= snapshot.count, snapshot.subdata(in: source.bytes) == source.original else {
+        guard source.bytes.upperBound <= snapshot.count, snapshot[source.bytes] == source.original else {
             throw LedgerFileError("The transaction changed on disk. Reload the ledger and open it again.")
         }
         var lo = source.bytes.lowerBound
@@ -188,23 +195,25 @@ enum LedgerFiles {
     }
 
     private static func deleteTransaction(source: LedgerSource, in folder: URL,
-                                          document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+                                          document: LedgerDocument, requireComplete: Bool,
+                                          previous: Snapshot? = nil) throws -> Snapshot {
         let path = source.path
         guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
         let target = folder.appendingPathComponent(path, isDirectory: false)
         guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
         let snapshot = try read(target)
         let output = try removingSourceRange(source, from: snapshot)
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
         try rejectNewNotices(before: document, after: loaded.document)
         try writeVerified(output, matching: snapshot, to: target, inside: folder)
         return loaded
     }
 
     private static func saveAppendedEntries(path: String, entries: [String], in folder: URL,
-                                            document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+                                            document: LedgerDocument, requireComplete: Bool,
+                                            previous: Snapshot? = nil) throws -> Snapshot {
         guard !entries.isEmpty else {
-            return try loadDocument(in: folder, requireComplete: requireComplete)
+            return try loadDocument(in: folder, requireComplete: requireComplete, previous: previous)
         }
         guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
         let target = folder.appendingPathComponent(path, isDirectory: false)
@@ -238,7 +247,7 @@ enum LedgerFiles {
         var output = snapshot
         output.append(contentsOf: (separator + joined + newline).utf8)
 
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
         let candidate = loaded.document
         if let issue = candidate.notices.first(where: { $0.path == path && $0.line >= startLine }) {
             throw LedgerFileError(issue.message.replacingOccurrences(of: "; transaction omitted", with: ""))
@@ -253,7 +262,8 @@ enum LedgerFiles {
     }
 
     private static func saveBalanceAssertion(path: String, text: String, in folder: URL,
-                                             document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+                                             document: LedgerDocument, requireComplete: Bool,
+                                             previous: Snapshot? = nil) throws -> Snapshot {
         guard document.files.contains(path) else { throw LedgerFileError("This file is no longer in the ledger.") }
         let target = folder.appendingPathComponent(path, isDirectory: false)
         guard inside(target, folder: folder) else { throw LedgerFileError("The file is outside the selected folder.") }
@@ -273,7 +283,7 @@ enum LedgerFiles {
         output.append(contentsOf: (separator + normalized + newline).utf8)
         let line = snapshot.reduce(1) { $0 + ($1 == 10 ? 1 : 0) } + separator.filter(\.isNewline).count
 
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
         let candidate = loaded.document
         guard let assertion = candidate.balanceAssertions.first(where: { $0.path == path && $0.line == line }) else {
             if let issue = candidate.notices.first(where: { $0.path == path && $0.line == line }) {
@@ -293,7 +303,8 @@ enum LedgerFiles {
     }
 
     private static func savePrices(path: String, lines: [String], in folder: URL,
-                                   document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+                                   document: LedgerDocument, requireComplete: Bool,
+                                   previous: Snapshot? = nil) throws -> Snapshot {
         struct PriceKey: Hashable {
             var date: Date
             var currency: String
@@ -324,20 +335,21 @@ enum LedgerFiles {
             toAppend.append(item.line)
         }
         if toAppend.isEmpty {
-            return try loadDocument(in: folder, requireComplete: requireComplete)
+            return try loadDocument(in: folder, requireComplete: requireComplete, previous: previous)
         }
         let newline = snapshot.range(of: Data([13, 10])) != nil ? "\r\n" : "\n"
         let prefix = snapshot.isEmpty || snapshot.last == 10 ? "" : newline
         var output = snapshot
         output.append(contentsOf: (prefix + toAppend.joined(separator: newline) + newline).utf8)
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
         try rejectNewNotices(before: document, after: loaded.document)
         try writeVerified(output, matching: snapshot, to: target, inside: folder)
         return loaded
     }
 
     private static func saveBudget(_ edit: LedgerBudgetEdit, expectedHash: Data?, in folder: URL,
-                                   document: LedgerDocument, requireComplete: Bool) throws -> Snapshot {
+                                   document: LedgerDocument, requireComplete: Bool,
+                                   previous: Snapshot? = nil) throws -> Snapshot {
         let path = edit.path
         guard document.files.contains(path) else { throw LedgerFileError("This budget file is no longer in the ledger.") }
         let target = folder.appendingPathComponent(path, isDirectory: false)
@@ -350,7 +362,7 @@ enum LedgerFiles {
         guard String(data: output, encoding: .utf8) != nil, !output.contains(0) else {
             throw LedgerFileError("Could not encode updated budget file.")
         }
-        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete)
+        let loaded = try loadDocument(in: folder, override: (path, output), requireComplete: requireComplete, previous: previous)
         let candidate = loaded.document
         try rejectNewNotices(before: document, after: candidate)
         let checkDate = max(LedgerDates.calendar.startOfDay(for: .now), edit.month.firstDay)
@@ -402,32 +414,407 @@ enum LedgerFiles {
         }
     }
 
+    private struct SendableMutBuffer<T>: @unchecked Sendable {
+        let base: UnsafeMutablePointer<T>
+    }
+
+    private struct FolderBoundary: Sendable {
+        let base: URL
+        let prefix: String
+        let canonicalRoot: String
+        let canonicalPrefix: String
+
+        init(_ folder: URL) {
+            let base = folder.standardizedFileURL
+            let canonicalRoot = base.resolvingSymlinksInPath().path
+            self.base = base
+            self.prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+            self.canonicalRoot = canonicalRoot
+            self.canonicalPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        }
+
+        @inline(__always)
+        func containsResolved(_ resolvedPath: String) -> Bool {
+            resolvedPath == canonicalRoot || resolvedPath.hasPrefix(canonicalPrefix)
+        }
+
+        @inline(__always)
+        func contains(_ url: URL) -> Bool {
+            containsResolved(url.standardizedFileURL.resolvingSymlinksInPath().path)
+        }
+    }
+
+    private enum ExpandedInclude: Sendable {
+        case matches(line: Int, urls: [URL])
+        case failure(line: Int, error: Error)
+    }
+
+    private enum LoadedWaveFile: Sendable {
+        case ok(path: String, hash: Data, result: LedgerParseResult, includes: [ExpandedInclude])
+        case failure(path: String, error: Error)
+    }
+
     private static func loadDocument(in folder: URL, override: (path: String, data: Data)? = nil,
                                      requireComplete: Bool = false, previous: Snapshot? = nil) throws -> Snapshot {
-        var document = LedgerDocument()
-        var fingerprint: [String: Data] = [:]
-        var visited: Set<String> = []
-        var checks: [LedgerCheck] = []
-        let base = folder.standardizedFileURL
-        let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+        let boundary = FolderBoundary(folder)
+        let base = boundary.base
+        let prefix = boundary.prefix
+        let rootName = LedgerDocument().root
+        let rootURL = base.appendingPathComponent(rootName, isDirectory: false).standardizedFileURL
 
-        func visit(_ file: URL, referringPath: String? = nil, line: Int = 0) throws {
-            let file = file.standardizedFileURL
-            guard inside(file, folder: folder), file.path.hasPrefix(prefix) else {
+        // When refreshing or saving against a previous snapshot, expand previously cached includes
+        // once and read + SHA-256 hash all candidate files in ONE batched NSFileCoordinator call.
+        var prefetched: [String: Result<(data: Data, hash: Data), Error>] = [:]
+        var prefetchedExpansions: [String: [ExpandedInclude]] = [:]
+        var resolvedIdentityCache: [String: String] = [:]
+
+        @inline(__always)
+        func resolveIdentity(_ stdURL: URL) -> String {
+            let key = stdURL.path
+            if let cached = resolvedIdentityCache[key] { return cached }
+            let resolved = stdURL.resolvingSymlinksInPath().path
+            resolvedIdentityCache[key] = resolved
+            return resolved
+        }
+
+        if let previous {
+            var prefetchPaths: [String] = []
+            var prefetchURLs: [URL] = []
+            var seenPrefetch: Set<String> = []
+            var dfsExpectedOrder: [String] = []
+            var dfsExpectedVisited: Set<String> = []
+            var canFastReuse = (override == nil)
+
+            func enqueuePrefetch(_ url: URL) -> String? {
+                let std = url.standardizedFileURL
+                guard std.path.hasPrefix(prefix) else { return nil }
+                let resolved = resolveIdentity(std)
+                guard boundary.containsResolved(resolved) else { return nil }
+                let rel = String(std.path.dropFirst(prefix.count))
+                if override?.path != rel, seenPrefetch.insert(rel).inserted {
+                    prefetchPaths.append(rel)
+                    prefetchURLs.append(std)
+                }
+                return resolved
+            }
+
+            func predictDFS(_ url: URL) {
+                let std = url.standardizedFileURL
+                guard std.path.hasPrefix(prefix) else { canFastReuse = false; return }
+                let identity = resolveIdentity(std)
+                guard boundary.containsResolved(identity) else { canFastReuse = false; return }
+                guard dfsExpectedVisited.insert(identity).inserted else { return }
+                let rel = String(std.path.dropFirst(prefix.count))
+                dfsExpectedOrder.append(rel)
+                if override?.path != rel, seenPrefetch.insert(rel).inserted {
+                    prefetchPaths.append(rel)
+                    prefetchURLs.append(std)
+                }
+                guard let cached = previous.parsedFiles[rel] else {
+                    canFastReuse = false
+                    return
+                }
+                if !cached.result.includes.isEmpty {
+                    var expandedList: [ExpandedInclude] = []
+                    expandedList.reserveCapacity(cached.result.includes.count)
+                    let dir = std.deletingLastPathComponent()
+                    for inc in cached.result.includes {
+                        do {
+                            let matches = try expand(inc.path, from: dir, boundary: boundary, requireComplete: requireComplete)
+                            guard !matches.isEmpty else { throw LedgerFileError("No file matches \(inc.path).") }
+                            expandedList.append(.matches(line: inc.line, urls: matches))
+                            for match in matches { predictDFS(match) }
+                        } catch {
+                            canFastReuse = false
+                            expandedList.append(.failure(line: inc.line, error: error))
+                        }
+                    }
+                    prefetchedExpansions[rel] = expandedList
+                } else {
+                    prefetchedExpansions[rel] = []
+                }
+            }
+
+            predictDFS(rootURL)
+            // Ensure any remaining previously-known paths are also prefetched in the single batch.
+            for rel in previous.fileOrder where !seenPrefetch.contains(rel) && override?.path != rel {
+                _ = enqueuePrefetch(base.appendingPathComponent(rel, isDirectory: false))
+            }
+
+            if !prefetchURLs.isEmpty {
+                let batch = readBatchWithHashes(prefetchURLs)
+                prefetched.reserveCapacity(prefetchPaths.count)
+                for i in prefetchPaths.indices {
+                    prefetched[prefetchPaths[i]] = batch[i]
+                }
+            }
+
+            // Ultra-fast unchanged refresh path: if every expected file in DFS order matched its
+            // exact SHA-256 content hash and no include changed, return `previous` directly.
+            if canFastReuse && dfsExpectedOrder == previous.fileOrder {
+                var allHashesMatch = true
+                for rel in dfsExpectedOrder {
+                    guard case .success(let item) = prefetched[rel],
+                          previous.fingerprint[rel] == item.hash else {
+                        allHashesMatch = false
+                        break
+                    }
+                }
+                if allHashesMatch {
+                    return previous
+                }
+            }
+        }
+
+        // Wave-batched reading and parallel multi-core parsing.
+        // Every wave reads newly discovered files in one NSFileCoordinator batch and hashes/parses
+        // them concurrently across CPU cores, reusing cached parse results whenever SHA-256 matches.
+        var loadedByIdentity: [String: LoadedWaveFile] = [:]
+        var wave: [URL] = [rootURL]
+        let previousParsed = previous?.parsedFiles ?? [:]
+        let cachedExpansionsSnapshot = prefetchedExpansions
+
+        struct WaveTask: Sendable {
+            let url: URL
+            let path: String
+            let identity: String
+            let preset: Result<(data: Data, hash: Data), Error>?
+        }
+
+        while !wave.isEmpty {
+            var tasks: [WaveTask] = []
+            var seenInWave: Set<String> = []
+            var needReadIndices: [Int] = []
+            var needReadURLs: [URL] = []
+
+            for rawURL in wave {
+                let std = rawURL.standardizedFileURL
+                guard std.path.hasPrefix(prefix) else { continue }
+                let identity = resolveIdentity(std)
+                guard boundary.containsResolved(identity) else { continue }
+                guard loadedByIdentity[identity] == nil, seenInWave.insert(identity).inserted else { continue }
+                let rel = String(std.path.dropFirst(prefix.count))
+                let preset: Result<(data: Data, hash: Data), Error>?
+                if let override, override.path == rel {
+                    preset = .success((override.data, Data(SHA256.hash(data: override.data))))
+                } else if let cachedRead = prefetched[rel] {
+                    preset = cachedRead
+                } else {
+                    preset = nil
+                }
+                let taskIdx = tasks.count
+                tasks.append(WaveTask(url: std, path: rel, identity: identity, preset: preset))
+                if preset == nil {
+                    needReadIndices.append(taskIdx)
+                    needReadURLs.append(std)
+                }
+            }
+
+            guard !tasks.isEmpty else { break }
+
+            var readResults = tasks.map(\.preset)
+            if !needReadURLs.isEmpty {
+                let batch = readBatchWithHashes(needReadURLs)
+                for (offset, taskIdx) in needReadIndices.enumerated() {
+                    readResults[taskIdx] = batch[offset]
+                }
+            }
+
+            let finalTasks = tasks
+            let finalReads = readResults
+            let taskCount = finalTasks.count
+            let outPtr = UnsafeMutablePointer<LoadedWaveFile?>.allocate(capacity: taskCount)
+            outPtr.initialize(repeating: nil, count: taskCount)
+            defer {
+                outPtr.deinitialize(count: taskCount)
+                outPtr.deallocate()
+            }
+            let outBox = SendableMutBuffer(base: outPtr)
+
+            @Sendable func processTask(_ i: Int) {
+                let task = finalTasks[i]
+                let dataResult = finalReads[i] ?? .failure(LedgerFileError("The file is unavailable."))
+                switch dataResult {
+                case .failure(let error):
+                    outBox.base[i] = .failure(path: task.path, error: error)
+                case .success(let item):
+                    let bytes = item.data
+                    let hash = item.hash
+                    let parsed: LedgerParseResult
+                    let reusedCachedParse: Bool
+                    if let cached = previousParsed[task.path], cached.hash == hash {
+                        parsed = cached.result
+                        reusedCachedParse = true
+                    } else {
+                        guard isValidUTF8(bytes) else {
+                            outBox.base[i] = .failure(path: task.path, error: LedgerFileError("File is not UTF-8."))
+                            return
+                        }
+                        parsed = Beancount.parse(bytes, path: task.path)
+                        reusedCachedParse = false
+                    }
+                    let expanded: [ExpandedInclude]
+                    if reusedCachedParse, let preExpanded = cachedExpansionsSnapshot[task.path] {
+                        expanded = preExpanded
+                    } else if !parsed.includes.isEmpty {
+                        var list: [ExpandedInclude] = []
+                        list.reserveCapacity(parsed.includes.count)
+                        let dir = task.url.deletingLastPathComponent()
+                        for entry in parsed.includes {
+                            do {
+                                let matches = try expand(entry.path, from: dir, boundary: boundary, requireComplete: requireComplete)
+                                guard !matches.isEmpty else { throw LedgerFileError("No file matches \(entry.path).") }
+                                list.append(.matches(line: entry.line, urls: matches))
+                            } catch {
+                                list.append(.failure(line: entry.line, error: error))
+                            }
+                        }
+                        expanded = list
+                    } else {
+                        expanded = []
+                    }
+                    outBox.base[i] = .ok(path: task.path, hash: hash, result: parsed, includes: expanded)
+                }
+            }
+
+            if taskCount == 1 {
+                processTask(0)
+            } else {
+                DispatchQueue.concurrentPerform(iterations: taskCount, execute: processTask)
+            }
+
+            var nextWave: [URL] = []
+            for i in 0 ..< taskCount {
+                let task = tasks[i]
+                guard let outcome = outPtr[i] else { continue }
+                loadedByIdentity[task.identity] = outcome
+                if case .ok(_, _, _, let includes) = outcome {
+                    for inc in includes {
+                        if case .matches(_, let urls) = inc {
+                            nextWave.append(contentsOf: urls)
+                        }
+                    }
+                }
+            }
+            wave = nextWave
+        }
+
+        // Exact DFS pre-order traversal to preserve deterministic file order, tie-breaking,
+        // error reporting, and fast unchanged-snapshot reuse.
+        enum DFSEvent {
+            case file(path: String, referringPath: String?, hash: Data, result: LedgerParseResult)
+            case notice(path: String, line: Int, message: String)
+        }
+
+        var events: [DFSEvent] = []
+        var visited: Set<String> = []
+        var fingerprint: [String: Data] = [:]
+        var fileOrder: [String] = []
+        var parsedFiles: [String: CachedFile] = [:]
+        var allMatchedPrevious = (previous != nil)
+        let prevOrder = previous?.fileOrder ?? []
+        let prevFingerprint = previous?.fingerprint ?? [:]
+
+        func walkDFS(_ file: URL, referringPath: String? = nil, line: Int = 0) throws {
+            let std = file.standardizedFileURL
+            let identity = resolveIdentity(std)
+            guard boundary.containsResolved(identity), std.path.hasPrefix(prefix) else {
                 throw LedgerFileError("Includes must be inside the selected folder.")
             }
-            let path = String(file.path.dropFirst(prefix.count))
-            let identity = file.resolvingSymlinksInPath().path
+            let path = String(std.path.dropFirst(prefix.count))
             guard visited.insert(identity).inserted else { return }
-            do {
-                let bytes = try (override?.path == path ? override!.data : read(file))
-                guard String(data: bytes, encoding: .utf8) != nil else { throw LedgerFileError("File is not UTF-8.") }
-                fingerprint[path] = Data(SHA256.hash(data: bytes))
-                let parsed = Beancount.parse(bytes, path: path)
+            guard let outcome = loadedByIdentity[identity] else {
+                let err = LedgerFileError("The file is unavailable.")
+                if requireComplete { throw LedgerAccessError(err) }
+                if let referringPath {
+                    allMatchedPrevious = false
+                    events.append(.notice(path: referringPath, line: line, message: "Could not read \(path): \(err.localizedDescription)"))
+                    return
+                } else {
+                    throw LedgerFileError("Could not open \(path). Select the folder containing \(path) and its includes.\n\n\(err.localizedDescription)")
+                }
+            }
+            switch outcome {
+            case .failure(_, let error):
+                if requireComplete { throw LedgerAccessError(error) }
+                if let referringPath {
+                    allMatchedPrevious = false
+                    events.append(.notice(path: referringPath, line: line, message: "Could not read \(path): \(error.localizedDescription)"))
+                } else {
+                    throw LedgerFileError("Could not open \(path). Select the folder containing \(path) and its includes.\n\n\(error.localizedDescription)")
+                }
+            case .ok(_, let hash, let parsed, let includes):
+                if allMatchedPrevious {
+                    let idx = fileOrder.count
+                    if idx >= prevOrder.count || prevOrder[idx] != path || prevFingerprint[path] != hash {
+                        allMatchedPrevious = false
+                    }
+                }
+                fileOrder.append(path)
+                fingerprint[path] = hash
+                parsedFiles[path] = CachedFile(hash: hash, result: parsed)
+                events.append(.file(path: path, referringPath: referringPath, hash: hash, result: parsed))
+                for inc in includes {
+                    switch inc {
+                    case .failure(let incLine, let error):
+                        if requireComplete { throw LedgerAccessError(error) }
+                        allMatchedPrevious = false
+                        events.append(.notice(path: path, line: incLine, message: error.localizedDescription))
+                    case .matches(let incLine, let urls):
+                        for match in urls {
+                            do {
+                                try walkDFS(match, referringPath: path, line: incLine)
+                            } catch {
+                                if requireComplete { throw LedgerAccessError(error) }
+                                allMatchedPrevious = false
+                                events.append(.notice(path: path, line: incLine, message: error.localizedDescription))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        do {
+            try walkDFS(rootURL)
+        } catch {
+            if requireComplete { throw LedgerAccessError(error) }
+            throw error
+        }
+
+        // Fast path: every file, its SHA-256 content hash, and the include order matched `previous`.
+        // Skip merging and rebooking completely.
+        if allMatchedPrevious, let previous, fileOrder.count == prevOrder.count, previous.fingerprint == fingerprint {
+            return previous
+        }
+
+        // Merge parsed fragments in exact DFS pre-order with pre-reserved capacities.
+        var document = LedgerDocument()
+        var checks: [LedgerCheck] = []
+        var totalTxns = 0
+        var totalPrices = 0
+        var totalChecks = 0
+        for event in events {
+            if case .file(_, _, _, let parsed) = event {
+                totalTxns += parsed.document.transactions.count
+                totalPrices += parsed.document.prices.count
+                totalChecks += parsed.checks.count
+            }
+        }
+        document.files.reserveCapacity(fileOrder.count)
+        document.transactions.reserveCapacity(totalTxns)
+        document.prices.reserveCapacity(totalPrices)
+        checks.reserveCapacity(totalChecks)
+
+        for event in events {
+            switch event {
+            case .notice(let noticePath, let noticeLine, let message):
+                document.notices.append(.init(path: noticePath, line: noticeLine, message: message))
+            case .file(let path, let referringPath, _, let parsed):
                 document.files.append(path)
-                document.transactions += parsed.document.transactions
-                document.notes += parsed.document.notes
-                document.prices += parsed.document.prices
+                document.transactions.append(contentsOf: parsed.document.transactions)
+                if !parsed.document.notes.isEmpty { document.notes.append(contentsOf: parsed.document.notes) }
+                if !parsed.document.prices.isEmpty { document.prices.append(contentsOf: parsed.document.prices) }
                 if let cfg = parsed.document.importSettings.importConfig {
                     document.importSettings.importConfig = cfg
                 }
@@ -437,78 +824,80 @@ enum LedgerFiles {
                 for file in parsed.document.priceFiles where !document.priceFiles.contains(file) {
                     document.priceFiles.append(file)
                 }
-                document.commodityPrices.merge(parsed.document.commodityPrices) { _, newer in newer }
+                if !parsed.document.commodityPrices.isEmpty {
+                    document.commodityPrices.merge(parsed.document.commodityPrices) { _, newer in newer }
+                }
                 document.datedEntries.formUnion(parsed.document.datedEntries)
-                document.notices += parsed.document.notices
-                checks += parsed.checks
+                if !parsed.document.notices.isEmpty { document.notices.append(contentsOf: parsed.document.notices) }
+                if !parsed.checks.isEmpty { checks.append(contentsOf: parsed.checks) }
                 for (name, account) in parsed.document.accounts {
-                    if let previous = document.accounts[name] {
-                        document.accounts[name] = LedgerAccount(name: name, opened: previous.opened ?? account.opened,
-                            closed: previous.closed ?? account.closed, currencies: previous.currencies.isEmpty ? account.currencies : previous.currencies,
-                            booking: previous.booking ?? account.booking)
-                    } else { document.accounts[name] = account }
+                    if let existing = document.accounts[name] {
+                        document.accounts[name] = LedgerAccount(
+                            name: name,
+                            opened: existing.opened ?? account.opened,
+                            closed: existing.closed ?? account.closed,
+                            currencies: existing.currencies.isEmpty ? account.currencies : existing.currencies,
+                            booking: existing.booking ?? account.booking
+                        )
+                    } else {
+                        document.accounts[name] = account
+                    }
                 }
                 for currency in parsed.document.operatingCurrencies where !document.operatingCurrencies.contains(currency) {
                     document.operatingCurrencies.append(currency)
                 }
-                document.roots.merge(parsed.document.roots) { current, _ in current }
-                if referringPath == nil { document.booking = parsed.document.booking }
-                else {
-                    document.booking.implicitPrices = document.booking.implicitPrices || parsed.document.booking.implicitPrices
-                    document.booking.autoOpenParents.formUnion(parsed.document.booking.autoOpenParents)
+                if !parsed.document.roots.isEmpty {
+                    document.roots.merge(parsed.document.roots) { current, _ in current }
                 }
-                document.presentation.format.places.merge(parsed.document.presentation.format.places) { original, _ in original }
-                document.presentation.collapsePatterns += parsed.document.presentation.collapsePatterns
-                document.presentation.collapseMetadata.merge(parsed.document.presentation.collapseMetadata) { original, _ in original }
-                document.presentation.format.localeIdentifier = document.presentation.format.localeIdentifier ?? parsed.document.presentation.format.localeIdentifier
-                if referringPath == nil { document.presentation.showClosed = parsed.document.presentation.showClosed }
-                document.acb.accountRoots.formUnion(parsed.document.acb.accountRoots)
-                document.acb.residencyDates.formUnion(parsed.document.acb.residencyDates)
-                document.acb.openingValues += parsed.document.acb.openingValues
-                document.budget.merge(parsed.document.budget)
-                for entry in parsed.includes {
-                    do {
-                        let matches = try expand(entry.path, from: file.deletingLastPathComponent(), inside: base, requireComplete: requireComplete)
-                        guard !matches.isEmpty else { throw LedgerFileError("No file matches \(entry.path).") }
-                        for match in matches { try visit(match, referringPath: path, line: entry.line) }
-                    } catch {
-                        if requireComplete { throw LedgerAccessError(error) }
-                        document.notices.append(.init(path: path, line: entry.line, message: error.localizedDescription))
+                if referringPath == nil {
+                    document.booking = parsed.document.booking
+                } else {
+                    document.booking.implicitPrices = document.booking.implicitPrices || parsed.document.booking.implicitPrices
+                    if !parsed.document.booking.autoOpenParents.isEmpty {
+                        document.booking.autoOpenParents.formUnion(parsed.document.booking.autoOpenParents)
                     }
                 }
-            } catch {
-                if requireComplete { throw LedgerAccessError(error) }
-                if let referringPath {
-                    document.notices.append(.init(path: referringPath, line: line, message: "Could not read \(path): \(error.localizedDescription)"))
-                } else {
-                    throw LedgerFileError("Could not open \(path). Select the folder containing \(path) and its includes.\n\n\(error.localizedDescription)")
+                if !parsed.document.presentation.format.places.isEmpty {
+                    document.presentation.format.places.merge(parsed.document.presentation.format.places) { original, _ in original }
+                }
+                if !parsed.document.presentation.collapsePatterns.isEmpty {
+                    document.presentation.collapsePatterns.append(contentsOf: parsed.document.presentation.collapsePatterns)
+                }
+                if !parsed.document.presentation.collapseMetadata.isEmpty {
+                    document.presentation.collapseMetadata.merge(parsed.document.presentation.collapseMetadata) { original, _ in original }
+                }
+                document.presentation.format.localeIdentifier = document.presentation.format.localeIdentifier ?? parsed.document.presentation.format.localeIdentifier
+                if referringPath == nil { document.presentation.showClosed = parsed.document.presentation.showClosed }
+                if !parsed.document.acb.accountRoots.isEmpty { document.acb.accountRoots.formUnion(parsed.document.acb.accountRoots) }
+                if !parsed.document.acb.residencyDates.isEmpty { document.acb.residencyDates.formUnion(parsed.document.acb.residencyDates) }
+                if !parsed.document.acb.openingValues.isEmpty { document.acb.openingValues.append(contentsOf: parsed.document.acb.openingValues) }
+                if parsed.document.budget.isConfigured || !parsed.document.budget.files.isEmpty || !parsed.document.budget.currencies.isEmpty
+                    || !parsed.document.budget.ignoreAccounts.isEmpty || !parsed.document.budget.incomeAccounts.isEmpty
+                    || !parsed.document.budget.mappings.isEmpty || parsed.document.budget.monthsAhead != nil
+                    || parsed.document.budget.allowNegativeRollover != nil || parsed.document.budget.includeStartingBalance != nil {
+                    document.budget.merge(parsed.document.budget)
                 }
             }
         }
-        do { try visit(base.appendingPathComponent(document.root, isDirectory: false)) }
-        catch {
-            if requireComplete { throw LedgerAccessError(error) }
-            throw error
-        }
-        // Still read every source and rediscover every include before reusing the booked document.
-        if let previous, previous.fingerprint == fingerprint { return previous }
+
         LedgerBooking.finish(&document, checks: checks)
-        return Snapshot(document: document, fingerprint: fingerprint)
+        return Snapshot(document: document, fingerprint: fingerprint, fileOrder: fileOrder, parsedFiles: parsedFiles)
     }
 
-    private static func expand(_ pattern: String, from directory: URL, inside folder: URL, requireComplete: Bool) throws -> [URL] {
+    private static func expand(_ pattern: String, from directory: URL, boundary: FolderBoundary, requireComplete: Bool) throws -> [URL] {
+        let folder = boundary.base
         let absolute: String
         if pattern.hasPrefix("/") { absolute = pattern }
         else if pattern.hasPrefix("~") { absolute = (pattern as NSString).expandingTildeInPath }
         else { absolute = directory.path + "/" + pattern }
-        let prefix = folder.path + (folder.path.hasSuffix("/") ? "" : "/")
+        let prefix = boundary.prefix
         guard absolute.hasPrefix(prefix) else { throw LedgerFileError("Include is outside the selected folder: \(pattern).") }
         let components = absolute.dropFirst(prefix.count).split(separator: "/").map(String.init)
         let fileManager = FileManager.default
         var globVisited: Set<String> = []
 
         func walk(_ current: URL, at index: Int) throws -> [URL] {
-            guard inside(current, folder: folder) else { throw LedgerFileError("Include is outside the selected folder: \(pattern).") }
+            guard boundary.contains(current) else { throw LedgerFileError("Include is outside the selected folder: \(pattern).") }
             if index == components.count {
                 let isDirectory = (try? current.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
                 return isDirectory ? [] : [current]
@@ -530,7 +919,7 @@ enum LedgerFiles {
                 return matches
             }
             if part.contains(where: { "*?[".contains($0) }) {
-                let children = try fileManager.contentsOfDirectory(at: current, includingPropertiesForKeys: [.isDirectoryKey])
+                let children = try fileManager.contentsOfDirectory(at: current, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 return try children.filter { child in
                     guard fnmatch(part, child.lastPathComponent, FNM_PERIOD) == 0 else { return false }
                     if index == components.count - 1 { return true }
@@ -737,6 +1126,117 @@ enum LedgerFiles {
         let accessed = folder.startAccessingSecurityScopedResource()
         defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
         return try work()
+    }
+
+    /// Strict RFC 3629 UTF-8 validation without allocating a full-file String copy.
+    private static func isValidUTF8(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return true }
+            let count = bytes.count
+            var i = 0
+            while i < count {
+                while i + 8 <= count {
+                    var word: UInt64 = 0
+                    memcpy(&word, base + i, 8)
+                    if (word & 0x8080_8080_8080_8080) != 0 { break }
+                    i += 8
+                }
+                if i >= count { break }
+                let b0 = base[i]
+                if b0 < 0x80 {
+                    i += 1
+                } else if b0 >= 0xC2 && b0 <= 0xDF {
+                    guard i + 1 < count, (base[i + 1] & 0xC0) == 0x80 else { return false }
+                    i += 2
+                } else if b0 == 0xE0 {
+                    guard i + 2 < count, base[i + 1] >= 0xA0 && base[i + 1] <= 0xBF,
+                          (base[i + 2] & 0xC0) == 0x80 else { return false }
+                    i += 3
+                } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+                    guard i + 2 < count, (base[i + 1] & 0xC0) == 0x80,
+                          (base[i + 2] & 0xC0) == 0x80 else { return false }
+                    i += 3
+                } else if b0 == 0xED {
+                    guard i + 2 < count, base[i + 1] >= 0x80 && base[i + 1] <= 0x9F,
+                          (base[i + 2] & 0xC0) == 0x80 else { return false }
+                    i += 3
+                } else if b0 == 0xF0 {
+                    guard i + 3 < count, base[i + 1] >= 0x90 && base[i + 1] <= 0xBF,
+                          (base[i + 2] & 0xC0) == 0x80, (base[i + 3] & 0xC0) == 0x80 else { return false }
+                    i += 4
+                } else if b0 >= 0xF1 && b0 <= 0xF3 {
+                    guard i + 3 < count, (base[i + 1] & 0xC0) == 0x80,
+                          (base[i + 2] & 0xC0) == 0x80, (base[i + 3] & 0xC0) == 0x80 else { return false }
+                    i += 4
+                } else if b0 == 0xF4 {
+                    guard i + 3 < count, base[i + 1] >= 0x80 && base[i + 1] <= 0x8F,
+                          (base[i + 2] & 0xC0) == 0x80, (base[i + 3] & 0xC0) == 0x80 else { return false }
+                    i += 4
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private static func readBatchWithHashes(_ urls: [URL]) -> [Result<(data: Data, hash: Data), Error>] {
+        guard !urls.isEmpty else { return [] }
+        if urls.count == 1 {
+            return [Result {
+                let data = try read(urls[0])
+                return (data, Data(SHA256.hash(data: data)))
+            }]
+        }
+        let count = urls.count
+        let outPtr = UnsafeMutablePointer<Result<(data: Data, hash: Data), Error>?>.allocate(capacity: count)
+        outPtr.initialize(repeating: nil, count: count)
+        defer {
+            outPtr.deinitialize(count: count)
+            outPtr.deallocate()
+        }
+        let outBox = SendableMutBuffer(base: outPtr)
+        let intents = urls.map { NSFileAccessIntent.readingIntent(with: $0, options: []) }
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let semaphore = DispatchSemaphore(value: 0)
+        let errorPtr = UnsafeMutablePointer<Error?>.allocate(capacity: 1)
+        errorPtr.initialize(to: nil)
+        defer {
+            errorPtr.deinitialize(count: 1)
+            errorPtr.deallocate()
+        }
+        let errorBox = SendableMutBuffer(base: errorPtr)
+        NSFileCoordinator().coordinate(with: intents, queue: queue) { coordinationError in
+            if let coordinationError {
+                errorBox.base[0] = coordinationError
+            } else {
+                DispatchQueue.concurrentPerform(iterations: count) { i in
+                    let coordinated = intents[i].url
+                    do {
+                        let data = try Data(contentsOf: coordinated)
+                        let hash = Data(SHA256.hash(data: data))
+                        outBox.base[i] = .success((data, hash))
+                    } catch {
+                        outBox.base[i] = .failure(LedgerAccessError(error))
+                    }
+                }
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        if errorPtr[0] != nil {
+            // If batch coordination itself failed (e.g. an evicted/missing item among valid siblings),
+            // retry individually so surviving files succeed and only the failing file errors.
+            return urls.map { url in
+                Result {
+                    let data = try read(url)
+                    return (data, Data(SHA256.hash(data: data)))
+                }
+            }
+        }
+        return (0 ..< count).map { outPtr[$0] ?? .failure(LedgerAccessError(LedgerFileError("The file is unavailable."))) }
     }
 
     private static func read(_ url: URL) throws -> Data {
