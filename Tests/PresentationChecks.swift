@@ -19,6 +19,7 @@ struct PresentationChecks {
         try balanceAssertionRegisterChecks()
         try transactionSummaries()
         try chartScales()
+        try chartRanges()
         try multiCurrencyPresentation()
         try accountTableCollapsing()
         try registerJumpTargets()
@@ -359,6 +360,61 @@ struct PresentationChecks {
                                                     periodStart: LedgerDates.parse("2026-06-20"),
                                                     today: LedgerDates.parse("2026-06-15")!) == 0,
                   "Future monthly period starting later in the current month plots no points")
+    }
+
+    private static func chartRanges() throws {
+        try check(StatementChartRange.resolve(first: 0.2, second: 3.6, count: 5) == 0...4,
+                  "Range resolve rounds and orders indices ascending")
+        try check(StatementChartRange.resolve(first: 9.5, second: -2.0, count: 5) == 0...4,
+                  "Range resolve clamps out-of-bounds touches and reverses order")
+        try check(StatementChartRange.resolve(first: 2.1, second: 2.3, count: 5) == 2...2,
+                  "Range resolve keeps a zero-width range when both fingers share a point")
+        try check(StatementChartRange.resolve(first: 0, second: 0, count: 1) == nil &&
+                  StatementChartRange.resolve(first: 0, second: 1, count: 0) == nil &&
+                  StatementChartRange.resolve(first: .nan, second: 2, count: 5) == nil,
+                  "Range resolve rejects charts with fewer than two points or non-finite inputs")
+
+        let d1 = LedgerDates.parse("2026-01-31")!
+        let d2 = LedgerDates.parse("2026-02-28")!
+        let d3 = LedgerDates.parse("2026-03-31")!
+        var nw1 = LedgerTotals(); nw1.add(.init(number: 1000, currency: "CAD")); nw1.add(.init(number: -500, currency: "USD"))
+        var nw2 = LedgerTotals(); nw2.add(.init(number: 1100, currency: "CAD")); nw2.add(.init(number: -200, currency: "USD"))
+        var nw3 = LedgerTotals(); nw3.add(.init(number: 1250, currency: "CAD")); nw3.add(.init(number: 100, currency: "USD"))
+        var inc1 = LedgerTotals(); inc1.add(.init(number: -3000, currency: "CAD"))
+        var exp1 = LedgerTotals(); exp1.add(.init(number: 1800, currency: "CAD"))
+        var inc2 = LedgerTotals(); inc2.add(.init(number: -3200, currency: "CAD"))
+        var exp2 = LedgerTotals(); exp2.add(.init(number: 2500, currency: "CAD"))
+        var inc3 = LedgerTotals(); inc3.add(.init(number: -500, currency: "CAD"))
+        var exp3 = LedgerTotals(); exp3.add(.init(number: 900, currency: "CAD"))
+        let points = [
+            LedgerChartPoint(date: d1, income: inc1, expenses: exp1, netWorth: nw1),
+            LedgerChartPoint(date: d2, income: inc2, expenses: exp2, netWorth: nw2),
+            LedgerChartPoint(date: d3, income: inc3, expenses: exp3, netWorth: nw3)
+        ]
+
+        let positive = StatementChartRange.balanceDelta(points: points, range: 0...2, currency: "CAD")
+        try check(positive?.start == 1000 && positive?.end == 1250 && positive?.delta == 250,
+                  "Balance delta computes start, end, and exact difference")
+        try check(positive?.percent.map { abs($0 - 0.25) < 1e-9 } == true,
+                  "Positive starting balance computes percentage change")
+
+        let fromNegative = StatementChartRange.balanceDelta(points: points, range: 0...2, currency: "USD")
+        try check(fromNegative?.delta == 600 && fromNegative?.percent == nil,
+                  "Negative starting balance omits percent change")
+
+        let fromZero = StatementChartRange.balanceDelta(points: points, range: 0...1, currency: "EUR")
+        try check(fromZero == .init(start: 0, end: 0, delta: 0, percent: nil),
+                  "Missing currency defaults to zero and omits percent change")
+
+        let flow = StatementChartRange.flowSummary(points: points, range: 0...2, currency: "CAD")
+        try check(flow == .init(income: 6700, expenses: 5200, net: 1500),
+                  "Flow summary sums income (negated from ledger sign), expenses, and net across inclusive range")
+        let singleFlow = StatementChartRange.flowSummary(points: points, range: 2...2, currency: "CAD")
+        try check(singleFlow == .init(income: 500, expenses: 900, net: -400),
+                  "Single-point flow summary returns that bucket's income, expenses, and net")
+        try check(StatementChartRange.balanceDelta(points: points, range: 0...3, currency: "CAD") == nil &&
+                  StatementChartRange.flowSummary(points: points, range: 0...3, currency: "CAD") == nil,
+                  "Out-of-bounds range returns nil")
     }
 
     private static func multiCurrencyPresentation() throws {

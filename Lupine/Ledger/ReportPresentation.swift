@@ -618,6 +618,66 @@ enum StatementChartCutoff {
     }
 }
 
+/// Resolves two-finger chart range selections and computes their balance delta or flow totals.
+enum StatementChartRange {
+    struct BalanceDelta: Equatable, Sendable {
+        var start: Decimal
+        var end: Decimal
+        var delta: Decimal
+        var percent: Double?
+    }
+
+    struct FlowSummary: Equatable, Sendable {
+        var income: Decimal
+        var expenses: Decimal
+        var net: Decimal
+    }
+
+    static func resolve(first: Double, second: Double, count: Int) -> ClosedRange<Int>? {
+        guard count >= 2, first.isFinite, second.isFinite else { return nil }
+        let a = min(max(0, Int(first.rounded())), count - 1)
+        let b = min(max(0, Int(second.rounded())), count - 1)
+        return min(a, b)...max(a, b)
+    }
+
+    static func balanceDelta(
+        points: [LedgerChartPoint],
+        range: ClosedRange<Int>,
+        currency: String
+    ) -> BalanceDelta? {
+        guard points.indices.contains(range.lowerBound),
+              points.indices.contains(range.upperBound) else { return nil }
+        let start = points[range.lowerBound].netWorth.values[currency] ?? 0
+        let end = points[range.upperBound].netWorth.values[currency] ?? 0
+        let delta = end - start
+        let rawPercent: Double?
+        if start > 0 {
+            let ratio = NSDecimalNumber(decimal: delta / start).doubleValue
+            rawPercent = ratio.isFinite ? ratio : nil
+        } else {
+            rawPercent = nil
+        }
+        return BalanceDelta(start: start, end: end, delta: delta, percent: rawPercent)
+    }
+
+    static func flowSummary(
+        points: [LedgerChartPoint],
+        range: ClosedRange<Int>,
+        currency: String
+    ) -> FlowSummary? {
+        guard points.indices.contains(range.lowerBound),
+              points.indices.contains(range.upperBound) else { return nil }
+        var income = Decimal.zero
+        var expenses = Decimal.zero
+        for index in range {
+            let point = points[index]
+            income -= point.income.values[currency] ?? 0
+            expenses += point.expenses.values[currency] ?? 0
+        }
+        return FlowSummary(income: income, expenses: expenses, net: income - expenses)
+    }
+}
+
 /// Resolves the ordered, deduplicated accounts a user can jump to from a transaction row.
 enum LedgerRegisterJumpTargets {
     static func accounts(for transaction: LedgerTransaction, currentAccount: String?) -> [String] {

@@ -1,5 +1,8 @@
 import SwiftUI
 import Charts
+#if os(iOS)
+import UIKit
+#endif
 
 struct StatementSummary: View {
     var report: LedgerReport
@@ -10,6 +13,7 @@ struct StatementSummary: View {
     @Binding var selectedCurrency: String?
     @Binding var selectedBalanceCurrencies: Set<String>?
     @State private var scrubbedIndex: Int?
+    @State private var scrubbedRange: ClosedRange<Int>?
     @State private var showingBalancePicker = false
     @Environment(\.ledgerFormat) private var format
 
@@ -33,16 +37,23 @@ struct StatementSummary: View {
                 today: today
             )
             : report.points.count
-        let activeIndex = scrubbedIndex.flatMap { (0..<plottedCount).contains($0) ? $0 : nil }
+        let activeRange = scrubbedRange.flatMap { range -> ClosedRange<Int>? in
+            guard plottedCount >= 2 else { return nil }
+            let lower = min(max(0, range.lowerBound), plottedCount - 1)
+            let upper = min(max(0, range.upperBound), plottedCount - 1)
+            return min(lower, upper)...max(lower, upper)
+        }
+        let activeIndex = activeRange == nil ? scrubbedIndex.flatMap { (0..<plottedCount).contains($0) ? $0 : nil } : nil
 
         VStack(alignment: .leading, spacing: 7) {
             if balance {
-                balanceHeader(currencies: balanceCodes, codes: codes, defaultCodes: defaultBalanceCodes, activeIndex: activeIndex)
+                balanceHeader(currencies: balanceCodes, codes: codes, defaultCodes: defaultBalanceCodes,
+                              activeIndex: activeIndex, activeRange: activeRange)
             } else {
-                incomeHeader(currency: incomeCurrency, codes: codes, activeIndex: activeIndex)
+                incomeHeader(currency: incomeCurrency, codes: codes, activeIndex: activeIndex, activeRange: activeRange)
             }
             StatementPlot(points: report.points, plottedCount: plottedCount, cadence: report.chartCadence, balance: balance,
-                          currencies: plottedCurrencies, selectedIndex: $scrubbedIndex)
+                          currencies: plottedCurrencies, selectedIndex: $scrubbedIndex, selectedRange: $scrubbedRange)
             if balance, let comparison = report.comparison {
                 comparisonBar(comparison, currencies: balanceCodes)
             }
@@ -51,8 +62,14 @@ struct StatementSummary: View {
         .padding(.horizontal, LedgerStyle.margin)
         .padding(.top, 8)
         .padding(.bottom, 8)
-        .onChange(of: period) { _, _ in scrubbedIndex = nil }
-        .onChange(of: plottedCurrencies) { _, _ in scrubbedIndex = nil }
+        .onChange(of: period) { _, _ in
+            scrubbedIndex = nil
+            scrubbedRange = nil
+        }
+        .onChange(of: plottedCurrencies) { _, _ in
+            scrubbedIndex = nil
+            scrubbedRange = nil
+        }
     }
 
     private func scrubDateLabel(for point: LedgerChartPoint) -> String {
@@ -61,12 +78,41 @@ struct StatementSummary: View {
         return point.date.formatted(.dateTime.month(.wide).year())
     }
 
-    private func incomeHeader(currency: String, codes: [String], activeIndex: Int?) -> some View {
+    private func scrubRangeLabel(for range: ClosedRange<Int>) -> String {
+        let startPoint = report.points[range.lowerBound]
+        let endPoint = report.points[range.upperBound]
+        if range.lowerBound == range.upperBound {
+            return scrubDateLabel(for: startPoint)
+        }
+        let startDate = balance ? min(startPoint.date, today) : startPoint.date
+        let endDate = balance ? min(endPoint.date, today) : endPoint.date
+        let formatter = DateIntervalFormatter()
+        formatter.calendar = LedgerDates.calendar
+        formatter.dateTemplate = (balance || report.chartCadence == .daily) ? "yMMMd" : "yMMM"
+        return formatter.string(from: startDate, to: endDate)
+    }
+
+    private func percentLabel(_ ratio: Double) -> String {
+        let rounded = (ratio * 1000).rounded() / 1000
+        let normalized = rounded == 0 ? 0 : rounded
+        let style = FloatingPointFormatStyle<Double>.Percent.percent
+            .precision(.fractionLength(1))
+            .sign(strategy: .always(includingZero: false))
+            .locale(format.localeIdentifier.map(Locale.init(identifier:)) ?? .current)
+        return normalized.formatted(style).replacingOccurrences(of: "-", with: "−")
+    }
+
+    private func incomeHeader(currency: String, codes: [String], activeIndex: Int?, activeRange: ClosedRange<Int>?) -> some View {
         let activePoint = activeIndex.map { report.points[$0] }
+        let headerLabel = activeRange.map(scrubRangeLabel(for:)) ?? activePoint.map(scrubDateLabel(for:))
         let incomeVal: Decimal
         let expenseVal: Decimal
         let netVal: Decimal
-        if let activePoint {
+        if let activeRange, let summary = StatementChartRange.flowSummary(points: report.points, range: activeRange, currency: currency) {
+            incomeVal = summary.income
+            expenseVal = summary.expenses
+            netVal = summary.net
+        } else if let activePoint {
             incomeVal = -(activePoint.income.values[currency] ?? 0)
             expenseVal = activePoint.expenses.values[currency] ?? 0
             netVal = incomeVal - expenseVal
@@ -80,9 +126,9 @@ struct StatementSummary: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(activePoint.map(scrubDateLabel(for:)) ?? period.activityLabel)
-                    .font(.caption.weight(activePoint != nil ? .semibold : .regular))
-                    .foregroundStyle(activePoint != nil ? LedgerStyle.accent : LedgerStyle.muted)
+                Text(headerLabel ?? period.activityLabel)
+                    .font(.caption.weight(headerLabel != nil ? .semibold : .regular))
+                    .foregroundStyle(headerLabel != nil ? LedgerStyle.accent : LedgerStyle.muted)
                 Spacer(minLength: 0)
                 if codes.count > 1 {
                     currencyPicker(codes, currency: currency)
@@ -115,16 +161,18 @@ struct StatementSummary: View {
         }
     }
 
-    private func balanceHeader(currencies: [String], codes: [String], defaultCodes: [String], activeIndex: Int?) -> some View {
+    private func balanceHeader(currencies: [String], codes: [String], defaultCodes: [String],
+                               activeIndex: Int?, activeRange: ClosedRange<Int>?) -> some View {
         let activePoint = activeIndex.map { report.points[$0] }
+        let headerLabel = activeRange.map(scrubRangeLabel(for:)) ?? activePoint.map(scrubDateLabel(for:))
         let singleCurrency = currencies.first ?? report.preferredCurrency
         let showCode = codes.count == 1
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(activePoint.map(scrubDateLabel(for:)) ?? "As of \(period.end.ledgerDayLabel)")
-                    .font(.caption.weight(activePoint != nil ? .semibold : .regular))
-                    .foregroundStyle(activePoint != nil ? LedgerStyle.accent : LedgerStyle.muted)
+                Text(headerLabel ?? "As of \(period.end.ledgerDayLabel)")
+                    .font(.caption.weight(headerLabel != nil ? .semibold : .regular))
+                    .foregroundStyle(headerLabel != nil ? LedgerStyle.accent : LedgerStyle.muted)
                 Spacer(minLength: 0)
                 if codes.count > 1 {
                     balanceCurrencyPicker(codes: codes, defaultCodes: defaultCodes, active: currencies)
@@ -135,7 +183,36 @@ struct StatementSummary: View {
                 }
             }
             if currencies.count > 1 {
-                multiSeriesLegend(currencies: currencies, activePoint: activePoint)
+                multiSeriesLegend(currencies: currencies, activePoint: activePoint, activeRange: activeRange)
+            } else if let activeRange,
+                      let info = StatementChartRange.balanceDelta(points: report.points, range: activeRange, currency: singleCurrency) {
+                let currency = singleCurrency
+                let deltaTint: Color = info.delta > 0 ? LedgerStyle.positive : info.delta < 0 ? LedgerStyle.clay : LedgerStyle.muted
+                let pct = info.percent.map(percentLabel)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 14) {
+                        metricCell(title: "Change", swatch: deltaTint,
+                                   amount: .init(number: info.delta, currency: currency),
+                                   showCode: false, signed: true, prominent: true, tint: deltaTint, detail: pct)
+                        Spacer(minLength: 4)
+                        metricCell(title: "Start", swatch: nil,
+                                   amount: .init(number: info.start, currency: currency),
+                                   showCode: false, alignment: .trailing)
+                        metricCell(title: "End", swatch: nil,
+                                   amount: .init(number: info.end, currency: currency),
+                                   showCode: false, alignment: .trailing)
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        metricRow(title: "Change", swatch: deltaTint,
+                                  amount: .init(number: info.delta, currency: currency),
+                                  showCode: showCode, signed: true, prominent: true, tint: deltaTint, detail: pct)
+                        metricRow(title: "Start", swatch: nil,
+                                  amount: .init(number: info.start, currency: currency), showCode: showCode)
+                        metricRow(title: "End", swatch: nil,
+                                  amount: .init(number: info.end, currency: currency), showCode: showCode)
+                    }
+                }
             } else if let activeIndex, let activePoint {
                 let currency = singleCurrency
                 let current = activePoint.netWorth.values[currency] ?? 0
@@ -209,7 +286,7 @@ struct StatementSummary: View {
         }
     }
 
-    private func multiSeriesLegend(currencies: [String], activePoint: LedgerChartPoint?) -> some View {
+    private func multiSeriesLegend(currencies: [String], activePoint: LedgerChartPoint?, activeRange: ClosedRange<Int>?) -> some View {
         let maxVisible = 6
         let visibleCount = currencies.count > maxVisible ? maxVisible - 1 : currencies.count
         let hiddenCount = currencies.count - visibleCount
@@ -218,7 +295,14 @@ struct StatementSummary: View {
         return LedgerFlowLayout(spacing: 6, lineSpacing: 5) {
             ForEach(0..<visibleCount, id: \.self) { index in
                 let code = currencies[index]
-                let number = values[code] ?? 0
+                let rangeDelta = activeRange.flatMap { StatementChartRange.balanceDelta(points: report.points, range: $0, currency: code) }
+                let number = rangeDelta?.delta ?? (values[code] ?? 0)
+                let signed = rangeDelta != nil
+                let textTint: Color = if let rangeDelta {
+                    rangeDelta.delta > 0 ? LedgerStyle.positive : rangeDelta.delta < 0 ? LedgerStyle.clay : LedgerStyle.muted
+                } else {
+                    LedgerStyle.ink
+                }
                 HStack(spacing: 5) {
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(LedgerStyle.chartColor(at: index))
@@ -227,17 +311,17 @@ struct StatementSummary: View {
                     Text(verbatim: code)
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .foregroundStyle(LedgerStyle.muted)
-                    Text(format.number(number, currency: code))
+                    Text(format.number(number, currency: code, signed: signed))
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
-                        .foregroundStyle(LedgerStyle.ink)
+                        .foregroundStyle(textTint)
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(LedgerStyle.surface, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(LedgerStyle.line.opacity(0.85), lineWidth: 0.5).allowsHitTesting(false))
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(format.amount(.init(number: number, currency: code)))
+                .accessibilityLabel(format.amount(.init(number: number, currency: code), signed: signed))
             }
             if hiddenCount > 0 {
                 Button { showingBalancePicker = true } label: {
@@ -292,7 +376,7 @@ struct StatementSummary: View {
 
     private func metricCell(title: String, swatch: Color?, amount: LedgerAmount, showCode: Bool,
                             signed: Bool = false, prominent: Bool = false, tint: Color = LedgerStyle.ink,
-                            alignment: HorizontalAlignment = .leading) -> some View {
+                            alignment: HorizontalAlignment = .leading, detail: String? = nil) -> some View {
         VStack(alignment: alignment, spacing: 2) {
             HStack(spacing: 4) {
                 if let swatch {
@@ -303,15 +387,24 @@ struct StatementSummary: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(LedgerStyle.muted)
             }
-            LedgerAmountText(amount: amount, showCode: showCode, signed: signed, tint: tint,
-                             font: prominent ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                LedgerAmountText(amount: amount, showCode: showCode, signed: signed, tint: tint,
+                                 font: prominent ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+                if let detail {
+                    Text(verbatim: detail)
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(tint.opacity(0.88))
+                }
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
     }
 
     private func metricRow(title: String, swatch: Color?, amount: LedgerAmount, showCode: Bool,
-                           signed: Bool = false, prominent: Bool = false, tint: Color = LedgerStyle.ink) -> some View {
+                           signed: Bool = false, prominent: Bool = false, tint: Color = LedgerStyle.ink,
+                           detail: String? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             HStack(spacing: 5) {
                 if let swatch {
@@ -321,8 +414,16 @@ struct StatementSummary: View {
                 Text(title).font(.caption).foregroundStyle(LedgerStyle.muted)
             }
             Spacer(minLength: 0)
-            LedgerAmountText(amount: amount, showCode: showCode, signed: signed, tint: tint,
-                             font: prominent ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                LedgerAmountText(amount: amount, showCode: showCode, signed: signed, tint: tint,
+                                 font: prominent ? .subheadline.weight(.semibold) : .footnote.weight(.semibold))
+                if let detail {
+                    Text(verbatim: detail)
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(tint.opacity(0.88))
+                }
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -648,6 +749,7 @@ private struct StatementPlot: View {
     var balance: Bool
     var currencies: [String]
     @Binding var selectedIndex: Int?
+    @Binding var selectedRange: ClosedRange<Int>?
     @State private var rawSelection: Double?
     @ScaledMetric(relativeTo: .caption2) private var singleHeight = 96.0
     @ScaledMetric(relativeTo: .caption2) private var multiHeight = 116.0
@@ -706,10 +808,38 @@ private struct StatementPlot: View {
         let xDomain: ClosedRange<Double> = balance
             ? (last == 0 ? -0.5...0.5 : -0.08...(Double(last) + 0.12))
             : -0.45...(Double(last) + 0.45)
-        let active = selectedIndex.flatMap { (0..<visibleCount).contains($0) ? $0 : nil }
+        let activeRange = selectedRange.flatMap { range -> ClosedRange<Int>? in
+            guard visibleCount >= 2 else { return nil }
+            let lower = min(max(0, range.lowerBound), visibleCount - 1)
+            let upper = min(max(0, range.upperBound), visibleCount - 1)
+            return min(lower, upper)...max(lower, upper)
+        }
+        let active = activeRange == nil ? selectedIndex.flatMap { (0..<visibleCount).contains($0) ? $0 : nil } : nil
+        let rangeTint: Color = {
+            guard let activeRange, balance, !multi,
+                  activeRange.lowerBound < samples.count, activeRange.upperBound < samples.count else {
+                return LedgerStyle.accent
+            }
+            let diff = samples[activeRange.upperBound].worth - samples[activeRange.lowerBound].worth
+            return diff > 0 ? LedgerStyle.positive : diff < 0 ? LedgerStyle.clay : LedgerStyle.accent
+        }()
         let multiStrokeWidth: CGFloat = seriesList.count <= 4 ? 1.75 : 1.4
 
         Chart {
+            if let activeRange {
+                let xStart = balance ? Double(activeRange.lowerBound) : Double(activeRange.lowerBound) - halfWidth
+                let xEnd = balance ? Double(activeRange.upperBound) : Double(activeRange.upperBound) + halfWidth
+                if !balance || activeRange.lowerBound < activeRange.upperBound {
+                    RectangleMark(
+                        xStart: .value(unit, xStart),
+                        xEnd: .value(unit, xEnd),
+                        yStart: .value("Lower bound", bounds.lowerBound),
+                        yEnd: .value("Upper bound", bounds.upperBound)
+                    )
+                    .foregroundStyle(rangeTint.opacity(balance && !multi ? 0.11 : 0.08))
+                    .accessibilityHidden(true)
+                }
+            }
             if let active {
                 RuleMark(x: .value(unit, Double(active)))
                     .foregroundStyle(LedgerStyle.faint.opacity(0.65))
@@ -730,7 +860,27 @@ private struct StatementPlot: View {
                         .lineStyle(StrokeStyle(lineWidth: multiStrokeWidth, lineCap: .round, lineJoin: .round))
                         .accessibilityLabel("\(series.currency), \(date)")
                     }
-                    if let active, active < series.points.count {
+                    if let activeRange {
+                        let endpoints = activeRange.lowerBound == activeRange.upperBound
+                            ? [activeRange.lowerBound]
+                            : [activeRange.lowerBound, activeRange.upperBound]
+                        ForEach(endpoints, id: \.self) { endpoint in
+                            if endpoint < series.points.count {
+                                let point = series.points[endpoint]
+                                let x = Double(point.id)
+                                if seriesList.count <= 5 {
+                                    PointMark(x: .value(unit, x), y: .value("Balance", point.value))
+                                        .foregroundStyle(series.color.opacity(0.24))
+                                        .symbolSize(90)
+                                        .accessibilityHidden(true)
+                                }
+                                PointMark(x: .value(unit, x), y: .value("Balance", point.value))
+                                    .foregroundStyle(series.color)
+                                    .symbolSize(28)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    } else if let active, active < series.points.count {
                         let point = series.points[active]
                         let x = Double(point.id)
                         if seriesList.count <= 5 {
@@ -763,7 +913,16 @@ private struct StatementPlot: View {
                             .foregroundStyle(LedgerStyle.accent)
                             .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
                             .accessibilityLabel(date)
-                        if let active, point.id == active {
+                        if let activeRange, point.id == activeRange.lowerBound || point.id == activeRange.upperBound {
+                            PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
+                                .foregroundStyle(rangeTint.opacity(0.26))
+                                .symbolSize(110)
+                                .accessibilityHidden(true)
+                            PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
+                                .foregroundStyle(rangeTint)
+                                .symbolSize(34)
+                                .accessibilityHidden(true)
+                        } else if let active, point.id == active {
                             PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
                                 .foregroundStyle(LedgerStyle.accent.opacity(0.26))
                                 .symbolSize(110)
@@ -772,16 +931,31 @@ private struct StatementPlot: View {
                                 .foregroundStyle(LedgerStyle.accent)
                                 .symbolSize(34)
                                 .accessibilityHidden(true)
-                        } else if active == nil && point.id == lastPlotted {
+                        } else if active == nil && activeRange == nil && point.id == lastPlotted {
                             PointMark(x: .value(unit, x), y: .value("Net worth", point.worth))
                                 .foregroundStyle(LedgerStyle.accent)
                                 .symbolSize(24)
                                 .accessibilityHidden(true)
                         }
                     } else {
-                        let dimmed = active != nil && active != point.id
+                        let dimmed = if let activeRange {
+                            !activeRange.contains(point.id)
+                        } else {
+                            active != nil && active != point.id
+                        }
                         flowBars(point, x: x, halfWidth: halfWidth, unit: unit, date: date, dimmed: dimmed)
                     }
+                }
+            }
+            if let activeRange, balance {
+                let endpoints = activeRange.lowerBound == activeRange.upperBound
+                    ? [activeRange.lowerBound]
+                    : [activeRange.lowerBound, activeRange.upperBound]
+                ForEach(endpoints, id: \.self) { endpoint in
+                    RuleMark(x: .value(unit, Double(endpoint)))
+                        .foregroundStyle((multi ? LedgerStyle.faint : rangeTint).opacity(0.55))
+                        .lineStyle(StrokeStyle(lineWidth: 0.9))
+                        .accessibilityHidden(true)
                 }
             }
         }
@@ -792,6 +966,7 @@ private struct StatementPlot: View {
         )
         .chartXScale(domain: xDomain)
         .chartYScale(domain: bounds)
+        #if !os(iOS)
         .chartXSelection(value: $rawSelection)
         .onChange(of: rawSelection) { _, value in
             guard let value, visibleCount > 0 else {
@@ -801,7 +976,12 @@ private struct StatementPlot: View {
             let clamped = min(max(0, Int(value.rounded())), visibleCount - 1)
             if selectedIndex != clamped { selectedIndex = clamped }
         }
+        #endif
+        .onChange(of: visibleCount) { _, count in
+            if count < 2 { selectedRange = nil }
+        }
         .sensoryFeedback(.selection, trigger: selectedIndex) { _, next in next != nil }
+        .sensoryFeedback(.selection, trigger: selectedRange) { _, next in next != nil }
         .chartXAxis {
             // Reserve a consistent X-axis band; render labels via ChartProxy so each label is
             // geometrically centered on its exact bar or data point.
@@ -816,6 +996,8 @@ private struct StatementPlot: View {
                     ForEach(xTicks, id: \.index) { tick in
                         if let x = proxy.position(forX: Double(tick.index)) {
                             let isSelected = active == tick.index
+                                || activeRange?.lowerBound == tick.index
+                                || activeRange?.upperBound == tick.index
                             let estHalf = CGFloat(tick.label.count) * 3.1
                             let minX = frame.minX + estHalf
                             let maxX = max(minX, frame.maxX - estHalf)
@@ -825,11 +1007,46 @@ private struct StatementPlot: View {
                                 .foregroundStyle(isSelected ? LedgerStyle.accent : LedgerStyle.faint)
                                 .fixedSize()
                                 .position(x: clampedX, y: frame.maxY + 9)
+                                .allowsHitTesting(false)
                         }
                     }
+                    #if os(iOS)
+                    if visibleCount > 0 {
+                        let leftPad: CGFloat = 8
+                        let rightPad: CGFloat = 8
+                        let hitMinX = max(0, frame.minX - leftPad)
+                        let hitMaxX = min(geo.size.width, frame.maxX + rightPad)
+                        let hitWidth = max(1, hitMaxX - hitMinX)
+                        ChartTouchOverlay(
+                            plotMinX: frame.minX - hitMinX,
+                            plotWidth: max(1, frame.width),
+                            allowsRange: visibleCount >= 2,
+                            valueAtX: { plotX in
+                                let clampedX = min(max(0, plotX), frame.width)
+                                return proxy.value(atX: clampedX, as: Double.self)
+                            },
+                            onChange: { event in
+                                switch event {
+                                case .none:
+                                    if selectedIndex != nil { selectedIndex = nil }
+                                    if selectedRange != nil { selectedRange = nil }
+                                case .single(let x):
+                                    if selectedRange != nil { selectedRange = nil }
+                                    let clamped = min(max(0, Int(x.rounded())), visibleCount - 1)
+                                    if selectedIndex != clamped { selectedIndex = clamped }
+                                case .range(let first, let second):
+                                    if selectedIndex != nil { selectedIndex = nil }
+                                    let resolved = StatementChartRange.resolve(first: first, second: second, count: visibleCount)
+                                    if selectedRange != resolved { selectedRange = resolved }
+                                }
+                            }
+                        )
+                        .frame(width: hitWidth, height: geo.size.height)
+                        .position(x: hitMinX + hitWidth / 2, y: geo.size.height / 2)
+                    }
+                    #endif
                 }
             }
-            .allowsHitTesting(false)
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: ticks) { value in
@@ -1279,3 +1496,261 @@ private struct AccountBalanceGrid: View {
         .accessibilityLabel(format.amount(value))
     }
 }
+
+#if os(iOS)
+private struct ChartTouchOverlay: UIViewRepresentable {
+    enum Event: Equatable {
+        case none
+        case single(Double)
+        case range(Double, Double)
+    }
+
+    let plotMinX: CGFloat
+    let plotWidth: CGFloat
+    let allowsRange: Bool
+    let valueAtX: (CGFloat) -> Double?
+    let onChange: (Event) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            plotMinX: plotMinX,
+            plotWidth: plotWidth,
+            allowsRange: allowsRange,
+            valueAtX: valueAtX,
+            onChange: onChange
+        )
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+        view.isUserInteractionEnabled = true
+        view.isAccessibilityElement = false
+
+        let recognizer = ChartScrubGestureRecognizer()
+        recognizer.allowsRange = allowsRange
+        recognizer.delegate = context.coordinator
+        recognizer.onOutput = { [weak coordinator = context.coordinator] output in
+            coordinator?.handle(output)
+        }
+        view.addGestureRecognizer(recognizer)
+        context.coordinator.recognizer = recognizer
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.plotMinX = plotMinX
+        coordinator.plotWidth = plotWidth
+        coordinator.allowsRange = allowsRange
+        coordinator.valueAtX = valueAtX
+        coordinator.onChange = onChange
+        coordinator.recognizer?.allowsRange = allowsRange
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.recognizer?.cancelHoldTimer()
+        coordinator.recognizer?.onOutput = nil
+        coordinator.recognizer = nil
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var plotMinX: CGFloat
+        var plotWidth: CGFloat
+        var allowsRange: Bool
+        var valueAtX: (CGFloat) -> Double?
+        var onChange: (Event) -> Void
+        weak var recognizer: ChartScrubGestureRecognizer?
+
+        init(plotMinX: CGFloat, plotWidth: CGFloat, allowsRange: Bool,
+             valueAtX: @escaping (CGFloat) -> Double?, onChange: @escaping (Event) -> Void) {
+            self.plotMinX = plotMinX
+            self.plotWidth = plotWidth
+            self.allowsRange = allowsRange
+            self.valueAtX = valueAtX
+            self.onChange = onChange
+        }
+
+        func handle(_ output: ChartScrubGestureRecognizer.Output) {
+            switch output {
+            case .none:
+                onChange(.none)
+            case .single(let localX):
+                let plotX = min(max(0, localX - plotMinX), plotWidth)
+                guard let value = valueAtX(plotX) else { return }
+                onChange(.single(value))
+            case .range(let localX1, let localX2):
+                let plotX1 = min(max(0, localX1 - plotMinX), plotWidth)
+                let plotX2 = min(max(0, localX2 - plotMinX), plotWidth)
+                guard let first = valueAtX(plotX1), let second = valueAtX(plotX2) else { return }
+                onChange(.range(first, second))
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+    }
+}
+
+@MainActor
+private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
+    enum Output {
+        case none
+        case single(CGFloat)
+        case range(CGFloat, CGFloat)
+    }
+
+    private enum Mode {
+        case idle
+        case pendingSingle
+        case single
+        case range
+    }
+
+    var allowsRange = true
+    var onOutput: ((Output) -> Void)?
+
+    private var mode: Mode = .idle
+    private var activeTouches: [UITouch] = []
+    private var trackedPair: (UITouch, UITouch)?
+    private var initialPoint: CGPoint?
+    private var holdTimer: Timer?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        for touch in touches where !activeTouches.contains(touch) {
+            activeTouches.append(touch)
+        }
+        guard let view else { return }
+
+        if mode == .range {
+            return
+        }
+        if allowsRange && activeTouches.count >= 2 {
+            cancelHoldTimer()
+            let first = activeTouches[0]
+            let second = activeTouches[1]
+            trackedPair = (first, second)
+            mode = .range
+            state = state == .possible ? .began : .changed
+            onOutput?(.range(first.location(in: view).x, second.location(in: view).x))
+            return
+        }
+        if mode == .idle, let touch = activeTouches.first {
+            mode = .pendingSingle
+            initialPoint = touch.location(in: view)
+            scheduleHoldTimer()
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard let view else { return }
+
+        switch mode {
+        case .idle:
+            break
+        case .pendingSingle:
+            guard let touch = activeTouches.first, let start = initialPoint else { return }
+            let current = touch.location(in: view)
+            let dx = abs(current.x - start.x)
+            let dy = abs(current.y - start.y)
+            if dx > 6 && dx > dy * 1.15 {
+                cancelHoldTimer()
+                mode = .single
+                state = .began
+                onOutput?(.single(current.x))
+            } else if dy > 8 && dy > dx * 1.15 {
+                cancelHoldTimer()
+                mode = .idle
+                state = .failed
+            }
+        case .single:
+            guard let touch = activeTouches.first else { return }
+            state = .changed
+            onOutput?(.single(touch.location(in: view).x))
+        case .range:
+            guard let pair = trackedPair else { return }
+            state = .changed
+            onOutput?(.range(pair.0.location(in: view).x, pair.1.location(in: view).x))
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        finish(touches, cancelled: false)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        finish(touches, cancelled: true)
+    }
+
+    override func reset() {
+        cancelHoldTimer()
+        if mode == .single || mode == .range {
+            onOutput?(.none)
+        }
+        mode = .idle
+        activeTouches.removeAll()
+        trackedPair = nil
+        initialPoint = nil
+        super.reset()
+    }
+
+    func cancelHoldTimer() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+    }
+
+    private func scheduleHoldTimer() {
+        cancelHoldTimer()
+        holdTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.mode == .pendingSingle,
+                      self.state == .possible,
+                      let view = self.view,
+                      let touch = self.activeTouches.first else { return }
+                self.holdTimer = nil
+                self.mode = .single
+                self.state = .began
+                self.onOutput?(.single(touch.location(in: view).x))
+            }
+        }
+    }
+
+    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
+        activeTouches.removeAll { touches.contains($0) }
+        switch mode {
+        case .range:
+            guard let pair = trackedPair,
+                  touches.contains(pair.0) || touches.contains(pair.1) else { return }
+            cancelHoldTimer()
+            trackedPair = nil
+            mode = .idle
+            onOutput?(.none)
+            state = cancelled ? .cancelled : .ended
+        case .single:
+            guard activeTouches.isEmpty else { return }
+            cancelHoldTimer()
+            mode = .idle
+            onOutput?(.none)
+            state = cancelled ? .cancelled : .ended
+        case .pendingSingle:
+            guard activeTouches.isEmpty else { return }
+            cancelHoldTimer()
+            mode = .idle
+            state = cancelled ? .cancelled : .failed
+        case .idle:
+            break
+        }
+    }
+}
+#endif
