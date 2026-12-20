@@ -598,6 +598,46 @@ enum ImportChecks {
         let fastResult = ScreenshotImporter.buildResult(from: fastRaw, ocr: fastOCR, document: document, referenceDate: ref)
         try check(fastResult.items.count == 1 && fastResult.items[0].postings[0].negative, "fast OCR absence of minus does not erase AI-detected minus sign")
         try check(fastResult.items[0].isDuplicate && !fastResult.items[0].isAccepted, "fast OCR reconciled item still detects duplicate")
+
+        // Verify multimodal double-emission on a single cropped row collapses to 1 entry.
+        let cropRows: [ScreenshotOCRRow] = [
+            .init(text: "Pitou Minou & Compagnons  |  $35.42  |  >", tokens: ["Pitou Minou & Compagnons", "$35.42", ">"], minY: 0.53, maxY: 0.78, midY: 0.65),
+            .init(text: "20 DEC", tokens: ["20 DEC"], minY: 0.35, maxY: 0.48, midY: 0.41),
+        ]
+        let cropOCR = ScreenshotOCRDocument(rows: cropRows, groupedText: cropRows.map(\.text).joined(separator: "\n"), recognitionMode: "accurate")
+        let cropRawDup = ScreenshotRawExtraction(
+            accountHint: "",
+            transactions: [
+                .init(dateText: "20 DEC", payee: "Pitou Minou & Compagnons", note: "", amountText: "$35.42"),
+                .init(dateText: "20 DEC", payee: "Pitou Minou & Compagnons", note: "", amountText: "$35.42"),
+            ],
+            engineLabel: "Apple Intelligence (Vision + OCR)",
+            usedAI: true,
+            statusNote: nil
+        )
+        let cropResult = ScreenshotImporter.buildResult(from: cropRawDup, ocr: cropOCR, document: document, referenceDate: ref)
+        try check(cropResult.items.count == 1, "collapsed duplicated AI emission of a single OCR transaction")
+
+        // Verify two genuine identical charges in OCR are both preserved.
+        let twoCoffeesRows: [ScreenshotOCRRow] = [
+            .init(text: "Cafe Local  |  $5.00", tokens: ["Cafe Local", "$5.00"], minY: 0.70, maxY: 0.75, midY: 0.725),
+            .init(text: "20 DEC", tokens: ["20 DEC"], minY: 0.65, maxY: 0.69, midY: 0.67),
+            .init(text: "Cafe Local  |  $5.00", tokens: ["Cafe Local", "$5.00"], minY: 0.50, maxY: 0.55, midY: 0.525),
+            .init(text: "20 DEC", tokens: ["20 DEC"], minY: 0.45, maxY: 0.49, midY: 0.47),
+        ]
+        let twoCoffeesOCR = ScreenshotOCRDocument(rows: twoCoffeesRows, groupedText: twoCoffeesRows.map(\.text).joined(separator: "\n"), recognitionMode: "accurate")
+        let twoCoffeesRaw = ScreenshotRawExtraction(
+            accountHint: "",
+            transactions: [
+                .init(dateText: "20 DEC", payee: "Cafe Local", note: "", amountText: "$5.00"),
+                .init(dateText: "20 DEC", payee: "Cafe Local", note: "", amountText: "$5.00"),
+            ],
+            engineLabel: "Apple Intelligence (Vision + OCR)",
+            usedAI: true,
+            statusNote: nil
+        )
+        let twoCoffeesResult = ScreenshotImporter.buildResult(from: twoCoffeesRaw, ocr: twoCoffeesOCR, document: document, referenceDate: ref)
+        try check(twoCoffeesResult.items.count == 2, "preserved two genuine identical transactions seen twice in OCR")
     }
 
     private static func generateTestPDF(at url: URL, pages: [[(x: CGFloat, y: CGFloat, text: String)]]) throws {

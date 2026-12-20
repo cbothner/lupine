@@ -161,6 +161,13 @@ enum ScreenshotImporter {
         var sawMinus = false
         var sawImplicitCurrency = false
         var lastParsedDate = refDateOrFallback(referenceDate)
+        var emittedCountsByKey: [String: Int] = [:]
+        var ocrAmountCounts: [String: Int] = [:]
+        for row in ocr.rows {
+            guard let rawAmt = extractAmountSubstring(from: row.text),
+                  let ocrParsed = parseAmountText(rawAmt, defaultCurrency: defaultCurrency) else { continue }
+            ocrAmountCounts[normalizeAmountNeedle(ocrParsed.unsignedText), default: 0] += 1
+        }
 
         for candidate in raw.transactions {
             let payeeClean = cleanTitle(candidate.payee)
@@ -175,11 +182,21 @@ enum ScreenshotImporter {
             )
             guard let parsedAmount = reconciled.amount, parsedAmount.unsignedNumber > 0 else { continue }
 
-            if parsedAmount.isNegative { sawMinus = true }
-            if !parsedAmount.currencyExplicit { sawImplicitCurrency = true }
-
             let date = parseDateText(candidate.dateText, referenceDate: refDateOrFallback(referenceDate)) ?? lastParsedDate
             lastParsedDate = date
+
+            // Guard against the multimodal model emitting the same transaction once from OCR text
+            // and again from the image, while preserving genuine repeated charges present in OCR.
+            let amountKey = normalizeAmountNeedle(parsedAmount.unsignedText)
+            let payeeKey = payeeClean.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            let dedupKey = "\(LedgerDates.iso(date))|\(payeeKey)|\(amountKey)|\(parsedAmount.isNegative)"
+            let maxAllowed = max(1, ocrAmountCounts[amountKey] ?? 0)
+            let seenSoFar = emittedCountsByKey[dedupKey, default: 0]
+            if seenSoFar >= maxAllowed { continue }
+            emittedCountsByKey[dedupKey] = seenSoFar + 1
+
+            if parsedAmount.isNegative { sawMinus = true }
+            if !parsedAmount.currencyExplicit { sawImplicitCurrency = true }
 
             if payeeClean.isEmpty && !noteClean.isEmpty {
                 noteClean = noteClean.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -633,6 +650,7 @@ enum ScreenshotImporter {
                 model: model,
                 instructions: """
                 Extract every complete transaction from this banking app screenshot using BOTH the image layout and the exact OCR text provided.
+                Output each visible transaction exactly ONCE — do NOT list the same transaction twice (once from OCR text and once from the image).
                 Copy dateText, payee, note, and amountText verbatim from the OCR text — do NOT reformat dates, alter spellings, or invent minus signs not present in OCR.
                 Include purchases, refunds, credits, transfers, and credit card payments.
                 Skip status bar times, navigation titles, filter dropdowns, and rows partially hidden behind the bottom tab bar.
