@@ -202,6 +202,13 @@ struct TransactionForm: View {
                             currencyPickerPostingID = nil
                         }
                     }
+                    if case .account(let id) = field,
+                       let idx = postings.firstIndex(where: { $0.id == id }),
+                       let current = accountQueries[id] ?? postings[idx].account,
+                       current.uppercased().contains(":FIXME") {
+                        accountQueries[id] = nil
+                        postings[idx].account = nil
+                    }
                     if let field, field != .payee {
                         let target: Field = if case .currency(let id) = field { .account(id) } else { field }
                         withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(target, anchor: .top) }
@@ -277,7 +284,10 @@ struct TransactionForm: View {
                     .submitLabel(.next)
                     .onSubmit { focus = .memo }
                 if focus == .payee && !payee.isEmpty {
-                    Button { payee = "" } label: {
+                    Button {
+                        payee = ""
+                        focus = .payee
+                    } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(LedgerStyle.faint)

@@ -10,6 +10,8 @@ enum ImportChecks {
         try deleteExistingTransaction()
         try endToEndPDFImportersWithPDFKit()
         try inboxURLAndStaging()
+        try screenshotParsingAndNormalization()
+        try screenshotCommonLegSignFlipAndDuplicates()
     }
 
     private static func check(_ value: @autoclosure () -> Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) throws {
@@ -455,6 +457,147 @@ enum ImportChecks {
         defer { staged.cleanup() }
         try check(staged.displayName == "card export.csv", "preserved staged filename")
         try check(FileManager.default.fileExists(atPath: staged.fileURL.path), "staged file written to temp")
+    }
+
+    private static func screenshotParsingAndNormalization() throws {
+        let ref = LedgerDates.parse("2026-12-20")!
+        try check(ScreenshotImporter.isImageFile(URL(fileURLWithPath: "/tmp/shot.png")), "png recognized as image")
+        try check(ScreenshotImporter.isImageFile(URL(fileURLWithPath: "/tmp/shot.HEIC")), "heic recognized as image")
+        try check(!ScreenshotImporter.isImageFile(URL(fileURLWithPath: "/tmp/stmt.pdf")), "pdf not image")
+        try check(!ScreenshotImporter.isImageFile(URL(fileURLWithPath: "/tmp/stmt.csv")), "csv not image")
+
+        let fileRef = ScreenshotImporter.referenceDate(for: URL(fileURLWithPath: "/tmp/Screenshot 2026-12-20 at 12.26.37.png"))
+        try check(LedgerDates.iso(fileRef) == "2026-12-20", "extracted reference date from screenshot filename")
+
+        try check(ScreenshotImporter.parseDateText("DECEMBER 15, 2026", referenceDate: ref).map(LedgerDates.iso) == "2026-12-15", "full uppercase month date")
+        try check(ScreenshotImporter.parseDateText("20 DEC", referenceDate: ref).map(LedgerDates.iso) == "2026-12-20", "yearless day-month date")
+        try check(ScreenshotImporter.parseDateText("15 déc. 2026", referenceDate: ref).map(LedgerDates.iso) == "2026-12-15", "French abbreviated month date")
+        let janRef = LedgerDates.parse("2027-01-03")!
+        try check(ScreenshotImporter.parseDateText("29 DEC", referenceDate: janRef).map(LedgerDates.iso) == "2026-12-29", "yearless December date rolls back in early January")
+        try check(ScreenshotImporter.parseDateText("Yesterday", referenceDate: ref).map(LedgerDates.iso) == "2026-12-19", "relative yesterday")
+
+        let minusAmt = ScreenshotImporter.parseAmountText("\u{2212} $97.76 CAD", defaultCurrency: "CAD")
+        try check(minusAmt?.isNegative == true && minusAmt?.unsignedText == "97.76" && minusAmt?.currency == "CAD" && minusAmt?.currencyExplicit == true, "unicode minus with explicit CAD")
+        let unsignedAmt = ScreenshotImporter.parseAmountText("$49.44", defaultCurrency: "CAD")
+        try check(unsignedAmt?.isNegative == false && unsignedAmt?.unsignedText == "49.44" && unsignedAmt?.currencyExplicit == false, "unsigned dollar amount marks currency implicit")
+        let parenAmt = ScreenshotImporter.parseAmountText("(1,234.56) USD", defaultCurrency: "CAD")
+        try check(parenAmt?.isNegative == true && parenAmt?.unsignedText == "1234.56" && parenAmt?.currency == "USD", "parenthesized negative grouped amount")
+        let eurCommaAmt = ScreenshotImporter.parseAmountText("12,34 EUR", defaultCurrency: "CAD")
+        try check(eurCommaAmt?.isNegative == false && eurCommaAmt?.unsignedText == "12.34" && eurCommaAmt?.currency == "EUR", "comma decimal EUR amount")
+    }
+
+    private static func screenshotCommonLegSignFlipAndDuplicates() throws {
+        let folder = try makeTempDir("screenshot")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let ledgerText = """
+            option "operating_currency" "CAD"
+            2020-01-01 open Assets:Wealthsimple:Chequing CAD
+            2020-01-01 open Liabilities:Wealthsimple:CreditCard CAD
+            2020-01-01 open Liabilities:RBC:Visa CAD
+            2020-01-01 open Expenses:Groceries CAD
+            2020-01-01 open Expenses:FIXME CAD
+
+            2026-12-15 * "Rch Kiwico" "Purchase"
+              Liabilities:Wealthsimple:CreditCard  -97.76 CAD
+              Expenses:FIXME  97.76 CAD
+
+            2026-12-19 * "Rb - Epicerie 8628 Montre"
+              Liabilities:RBC:Visa  -17.99 CAD
+              Expenses:Groceries  17.99 CAD
+            """
+        try Data(ledgerText.utf8).write(to: folder.appendingPathComponent("ledger.beancount"))
+        let document = try LedgerFiles.load(folder: folder)
+        let ref = LedgerDates.parse("2026-12-20")!
+
+        // Pattern A: Wealthsimple activity list (explicit minus signs + account hint + explicit CAD).
+        let activityRows: [ScreenshotOCRRow] = [
+            .init(text: "12:28 :", tokens: ["12:28 :"], minY: 0.95, maxY: 0.97, midY: 0.96),
+            .init(text: "Activity", tokens: ["Activity"], minY: 0.89, maxY: 0.91, midY: 0.90),
+            .init(text: "Quick filters v  |  Wealthsimple credit card v", tokens: ["Quick filters v", "Wealthsimple credit card v"], minY: 0.84, maxY: 0.86, midY: 0.85),
+            .init(text: "DECEMBER 15, 2026", tokens: ["DECEMBER 15, 2026"], minY: 0.77, maxY: 0.79, midY: 0.78),
+            .init(text: "Rch Kiwico  |  - $97.76 CAD", tokens: ["Rch Kiwico", "- $97.76 CAD"], minY: 0.74, maxY: 0.76, midY: 0.75),
+            .init(text: "Purchase", tokens: ["Purchase"], minY: 0.72, maxY: 0.73, midY: 0.725),
+            .init(text: "Wealthsimple credit card", tokens: ["Wealthsimple credit card"], minY: 0.70, maxY: 0.71, midY: 0.705),
+            .init(text: "DECEMBER 12, 2026", tokens: ["DECEMBER 12, 2026"], minY: 0.63, maxY: 0.65, midY: 0.64),
+            .init(text: "Calvinklein-Esw-Ca  |  $21.00 CAD", tokens: ["Calvinklein-Esw-Ca", "$21.00 CAD"], minY: 0.60, maxY: 0.62, midY: 0.61),
+            .init(text: "Refund", tokens: ["Refund"], minY: 0.58, maxY: 0.59, midY: 0.585),
+            .init(text: "Wealthsimple credit card", tokens: ["Wealthsimple credit card"], minY: 0.56, maxY: 0.57, midY: 0.565),
+            .init(text: "DECEMBER 9, 2026", tokens: ["DECEMBER 9, 2026"], minY: 0.49, maxY: 0.51, midY: 0.50),
+            .init(text: "Credit card payment  |  $939.19 CAD", tokens: ["Credit card payment", "$939.19 CAD"], minY: 0.46, maxY: 0.48, midY: 0.47),
+            .init(text: "From: Chequing", tokens: ["From: Chequing"], minY: 0.44, maxY: 0.45, midY: 0.445),
+            .init(text: "Wealthsimple credit card", tokens: ["Wealthsimple credit card"], minY: 0.42, maxY: 0.43, midY: 0.425),
+        ]
+        let activityOCR = ScreenshotOCRDocument(rows: activityRows, groupedText: activityRows.map(\.text).joined(separator: "\n"), recognitionMode: "accurate")
+        let activityHeuristic = ScreenshotImporter.parseTransactionsHeuristically(rows: activityRows)
+        let activityResult = ScreenshotImporter.buildResult(from: activityHeuristic, ocr: activityOCR, document: document, referenceDate: ref)
+        try check(activityResult.screenshotImport?.suggestedAccount == "Liabilities:Wealthsimple:CreditCard", "matched Wealthsimple credit card over Chequing")
+        try check(activityResult.items.count == 3, "parsed all 3 Activity rows including payment")
+        try check(activityResult.items[0].isDuplicate && !activityResult.items[0].isAccepted, "flagged existing Rch Kiwico duplicate")
+        try check(activityResult.items[0].postings[0].negative && !activityResult.items[1].postings[0].negative, "preserved purchase negative and refund positive")
+        try check(activityResult.items[2].narration == "From: Chequing", "kept payment subtitle")
+        try check(activityResult.items[1].postings[1].account == "Expenses:FIXME", "defaulted counterpart leg to Expenses:FIXME")
+
+        // Verify sign reconciliation overrides hallucinated minus sign on unsigned OCR row.
+        let cardRows: [ScreenshotOCRRow] = [
+            .init(text: "Transactions", tokens: ["Transactions"], minY: 0.90, maxY: 0.92, midY: 0.91),
+            .init(text: "Fizz  |  $49.44 >", tokens: ["Fizz", "$49.44 >"], minY: 0.85, maxY: 0.87, midY: 0.86),
+            .init(text: "20 DEC", tokens: ["20 DEC"], minY: 0.83, maxY: 0.84, midY: 0.835),
+            .init(text: "Rb - Epicerie 8628 Montre  |  $17.99", tokens: ["Rb - Epicerie 8628 Montre", "$17.99"], minY: 0.70, maxY: 0.72, midY: 0.71),
+            .init(text: "19 DEC", tokens: ["19 DEC"], minY: 0.68, maxY: 0.69, midY: 0.685),
+        ]
+        let cardOCR = ScreenshotOCRDocument(rows: cardRows, groupedText: cardRows.map(\.text).joined(separator: "\n"), recognitionMode: "accurate")
+        let cardRawWithHallucinatedMinus = ScreenshotRawExtraction(
+            accountHint: "",
+            transactions: [
+                .init(dateText: "20 DEC", payee: "Fizz", note: "", amountText: "- $49.44"),
+                .init(dateText: "19 DEC", payee: "Rb - Epicerie 8628 Montre", note: "", amountText: "- $17.99"),
+            ],
+            engineLabel: "Apple Intelligence (Vision + OCR)",
+            usedAI: true,
+            statusNote: nil
+        )
+        var cardResult = ScreenshotImporter.buildResult(from: cardRawWithHallucinatedMinus, ocr: cardOCR, document: document, referenceDate: ref)
+        try check(cardResult.screenshotImport?.allAmountsUnsigned == true, "reconciled hallucinated minus signs back to OCR unsigned state")
+        try check(cardResult.screenshotImport?.hasImplicitCurrency == true, "flagged implicit currency")
+        try check(cardResult.screenshotImport?.suggestedAccount == nil, "no account hint yields nil suggested account")
+        try check(cardResult.items.allSatisfy { !$0.postings[0].negative }, "as-shown amounts are positive before flipping")
+
+        // Select RBC Visa and flip signs: duplicate on 2026-12-19 (-17.99 CAD) should light up.
+        ScreenshotImporter.applyCommonAccount("Liabilities:RBC:Visa", to: &cardResult.items)
+        for i in cardResult.items.indices {
+            ScreenshotImporter.applySignFlip(true, to: &cardResult.items[i])
+        }
+        ScreenshotImporter.markDuplicates(in: &cardResult.items, commonAccount: "Liabilities:RBC:Visa", document: document, respectedManualIDs: [])
+        try check(!cardResult.items[0].isDuplicate && cardResult.items[0].isAccepted, "new Fizz entry accepted")
+        try check(cardResult.items[1].isDuplicate && !cardResult.items[1].isAccepted, "RBC duplicate detected after selecting account and flipping signs")
+
+        // Switch implicit currency to USD and verify both legs update cleanly + save to disk.
+        ScreenshotImporter.applyImplicitCurrency("USD", to: &cardResult.items)
+        try check(cardResult.items[0].postings.allSatisfy { $0.currency == "USD" }, "updated implicit currency across both legs")
+        cardResult.items[0].postings[1].account = "Expenses:Groceries"
+        guard let formatted = cardResult.items[0].formattedBeancount(decimalSeparator: ".") else {
+            throw LedgerFileError("Failed to format screenshot entry")
+        }
+        let saved = try LedgerFiles.save(.appendEntries(path: "ledger.beancount", entries: [formatted]), in: folder, document: document)
+        try check(saved.notices.isEmpty && saved.transactions.count == 3, "saved screenshot transaction cleanly with zero notices")
+        try check(saved.transactions.last?.postings.first?.units == LedgerAmount(number: Decimal(string: "-49.44")!, currency: "USD"), "persisted flipped USD amount")
+
+        // Verify fast-OCR fallback does not erase a minus sign detected by the AI model.
+        let fastRows: [ScreenshotOCRRow] = [
+            .init(text: "Rch Kiwico  |  $97.76 CAD", tokens: ["Rch Kiwico", "$97.76 CAD"], minY: 0.74, maxY: 0.76, midY: 0.75),
+        ]
+        let fastOCR = ScreenshotOCRDocument(rows: fastRows, groupedText: fastRows[0].text, recognitionMode: "fast")
+        let fastRaw = ScreenshotRawExtraction(
+            accountHint: "Wealthsimple credit card",
+            transactions: [.init(dateText: "DECEMBER 15, 2026", payee: "Rch Kiwico", note: "Purchase", amountText: "- $97.76 CAD")],
+            engineLabel: "Apple Intelligence (Vision + OCR)",
+            usedAI: true,
+            statusNote: nil
+        )
+        let fastResult = ScreenshotImporter.buildResult(from: fastRaw, ocr: fastOCR, document: document, referenceDate: ref)
+        try check(fastResult.items.count == 1 && fastResult.items[0].postings[0].negative, "fast OCR absence of minus does not erase AI-detected minus sign")
+        try check(fastResult.items[0].isDuplicate && !fastResult.items[0].isAccepted, "fast OCR reconciled item still detects duplicate")
     }
 
     private static func generateTestPDF(at url: URL, pages: [[(x: CGFloat, y: CGFloat, text: String)]]) throws {

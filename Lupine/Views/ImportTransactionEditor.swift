@@ -4,86 +4,120 @@ import Foundation
 /// Fast 2-tap account picker launched when tapping a posting account (especially `Expenses:FIXME`)
 /// directly on an Import Review card.
 struct QuickAccountPickerSheet: View {
+    private struct AccountEntry {
+        let name: String
+        let folded: String
+        let leaf: String
+        let isBalanceSheet: Bool
+    }
+
     let document: LedgerDocument
     let date: Date
     let currentAccount: String
     let transactionTitle: String
+    var navigationTitle: String = "Choose Account"
+    var prioritizeBalanceSheet: Bool = false
     let onSelect: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @FocusState private var searchFocused: Bool
-    private let suggestions: LedgerEntrySuggestions
+    private let orderedEntries: [AccountEntry]
 
     init(
         document: LedgerDocument,
         date: Date,
         currentAccount: String,
         transactionTitle: String,
+        navigationTitle: String = "Choose Account",
+        prioritizeBalanceSheet: Bool = false,
         onSelect: @escaping (String) -> Void
     ) {
         self.document = document
         self.date = date
         self.currentAccount = currentAccount
         self.transactionTitle = transactionTitle
+        self.navigationTitle = navigationTitle
+        self.prioritizeBalanceSheet = prioritizeBalanceSheet
         self.onSelect = onSelect
-        self.suggestions = LedgerEntrySuggestions(document: document)
+
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        var openSet: Set<String> = []
+        openSet.reserveCapacity(document.accounts.count)
+        for account in document.accounts.values where account.opened != nil && account.isOpen(on: day) {
+            openSet.insert(account.name)
+        }
+        var recent: [String] = []
+        var seen: Set<String> = []
+        for tx in document.transactions.reversed() {
+            for p in tx.postings where openSet.contains(p.account) && seen.insert(p.account).inserted {
+                recent.append(p.account)
+            }
+            if recent.count >= 60 { break }
+        }
+        let remaining = openSet.subtracting(seen).sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
+        let ordered = recent + remaining
+        let finalNames: [String]
+        if prioritizeBalanceSheet {
+            let primary = ordered.filter { $0.hasPrefix("Liabilities:") || $0.hasPrefix("Assets:") }
+            let secondary = ordered.filter { !$0.hasPrefix("Liabilities:") && !$0.hasPrefix("Assets:") }
+            finalNames = primary + secondary
+        } else {
+            finalNames = ordered
+        }
+        self.orderedEntries = finalNames.map { name in
+            AccountEntry(
+                name: name,
+                folded: name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current),
+                leaf: LedgerAccountNames.short(name)
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current),
+                isBalanceSheet: name.hasPrefix("Liabilities:") || name.hasPrefix("Assets:")
+            )
+        }
     }
 
-    private var matchingAccounts: [String] {
-        let day = LedgerDates.calendar.startOfDay(for: date)
+    private func filteredAccounts() -> [String] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            // Show recent/frequently used open accounts, prioritizing expenses first when replacing FIXME.
-            let open = document.accounts.values
-                .filter { $0.opened != nil && $0.isOpen(on: day) }
-                .map(\.name)
-            var recent: [String] = []
-            var seen: Set<String> = []
-            for tx in document.transactions.reversed() {
-                for p in tx.postings where open.contains(p.account) && seen.insert(p.account).inserted {
-                    recent.append(p.account)
-                }
-                if recent.count >= 60 { break }
-            }
-            let remaining = open.filter { !seen.contains($0) }.sorted {
-                $0.localizedStandardCompare($1) == .orderedAscending
-            }
-            return recent + remaining
+            return orderedEntries.map(\.name)
         }
 
         let needle = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
         let words = needle.split { $0.isWhitespace || $0 == ":" }
-        var scored: [(rank: Int, name: String)] = []
-        for account in document.accounts.values where account.opened != nil && account.isOpen(on: day) {
-            let folded = account.name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
-            let leaf = LedgerAccountNames.short(account.name)
-                .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
-            if leaf == needle || folded == needle {
-                scored.append((0, account.name))
-            } else if leaf.hasPrefix(needle) {
-                scored.append((1, account.name))
-            } else if folded.hasPrefix(needle) {
-                scored.append((2, account.name))
-            } else if words.allSatisfy({ folded.contains($0) }) {
-                scored.append((3, account.name))
+        var scored: [(rank: Int, entry: AccountEntry)] = []
+        for entry in orderedEntries {
+            if entry.leaf == needle || entry.folded == needle {
+                scored.append((0, entry))
+            } else if entry.leaf.hasPrefix(needle) {
+                scored.append((1, entry))
+            } else if entry.folded.hasPrefix(needle) {
+                scored.append((2, entry))
+            } else if words.allSatisfy({ entry.folded.contains($0) }) {
+                scored.append((3, entry))
             }
         }
         return scored
             .sorted { lhs, rhs in
                 if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                if prioritizeBalanceSheet && lhs.entry.isBalanceSheet != rhs.entry.isBalanceSheet {
+                    return lhs.entry.isBalanceSheet
+                }
+                return lhs.entry.name.localizedStandardCompare(rhs.entry.name) == .orderedAscending
             }
-            .map(\.name)
+            .map(\.entry.name)
     }
 
-    private var customValidAccount: String? {
+    private func customValidAccount(given results: [String]) -> String? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Beancount.validAccount(trimmed), !matchingAccounts.contains(trimmed) else { return nil }
+        guard Beancount.validAccount(trimmed), !results.contains(trimmed) else { return nil }
         return trimmed
     }
 
     var body: some View {
+        let results = filteredAccounts()
+        let custom = customValidAccount(given: results)
         NavigationStack {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -105,9 +139,9 @@ struct QuickAccountPickerSheet: View {
                             #endif
                             .submitLabel(.done)
                             .onSubmit {
-                                if let first = matchingAccounts.first {
+                                if let first = results.first {
                                     choose(first)
-                                } else if let custom = customValidAccount {
+                                } else if let custom {
                                     choose(custom)
                                 }
                             }
@@ -132,7 +166,7 @@ struct QuickAccountPickerSheet: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if let custom = customValidAccount {
+                        if let custom {
                             Button { choose(custom) } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "plus.circle.fill")
@@ -154,13 +188,13 @@ struct QuickAccountPickerSheet: View {
                             LedgerRule(opacity: 0.6).padding(.leading, LedgerStyle.margin)
                         }
 
-                        let results = matchingAccounts
                         if results.isEmpty {
                             Text("No matching open accounts for \(LedgerDates.iso(date)).")
                                 .font(.footnote)
                                 .foregroundStyle(LedgerStyle.muted)
                                 .padding(LedgerStyle.margin)
                         } else {
+                            let lastAccount = results.last
                             ForEach(results, id: \.self) { name in
                                 Button { choose(name) } label: {
                                     HStack(spacing: 8) {
@@ -180,7 +214,7 @@ struct QuickAccountPickerSheet: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(LedgerPress())
-                                if name != results.last {
+                                if name != lastAccount {
                                     LedgerRule(opacity: 0.5).padding(.leading, LedgerStyle.margin)
                                 }
                             }
@@ -190,7 +224,7 @@ struct QuickAccountPickerSheet: View {
             }
             .background(LedgerStyle.background.ignoresSafeArea())
             .foregroundStyle(LedgerStyle.ink)
-            .ledgerNavigationTitle("Choose Account")
+            .ledgerNavigationTitle(navigationTitle)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -274,6 +308,12 @@ struct ImportTransactionEditor: View {
                     if old == .tag && next != .tag {
                         commitTagInput()
                     }
+                    if case .account(let id) = next,
+                       let idx = draft.postings.firstIndex(where: { $0.id == id }),
+                       draft.postings[idx].account.uppercased().contains(":FIXME") {
+                        draft.postings[idx].account = ""
+                        accountQueries[id] = ""
+                    }
                     if let next, next != .payee {
                         withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(next, anchor: .top) }
                     }
@@ -341,12 +381,18 @@ struct ImportTransactionEditor: View {
                         .submitLabel(.next)
                         .onSubmit { focus = .memo }
                     if !draft.payee.isEmpty {
-                        Button { draft.payee = "" } label: {
+                        Button {
+                            draft.payee = ""
+                            focus = .payee
+                        } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(LedgerStyle.faint)
+                                .frame(width: 28, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(LedgerPress())
+                        .accessibilityLabel("Clear payee")
                     }
                 }
                 .padding(.horizontal, 12)

@@ -102,6 +102,47 @@ struct ImportDraftItem: Identifiable, Hashable, Sendable {
     var isAccepted: Bool
     var isEdited: Bool
     var isImported: Bool
+    var screenshot: ScreenshotSourceMeta?
+
+    init(
+        id: UUID = UUID(),
+        original: LedgerImportedEntry,
+        kind: Kind,
+        date: Date,
+        flag: String,
+        payee: String,
+        narration: String,
+        tags: [String],
+        metaLines: [String],
+        metaDisplay: [LedgerImportMetaItem],
+        postings: [ImportDraftPosting],
+        rawDirective: String,
+        isDuplicate: Bool,
+        duplicateOf: LedgerImportDuplicateInfo?,
+        isAccepted: Bool,
+        isEdited: Bool,
+        isImported: Bool,
+        screenshot: ScreenshotSourceMeta? = nil
+    ) {
+        self.id = id
+        self.original = original
+        self.kind = kind
+        self.date = date
+        self.flag = flag
+        self.payee = payee
+        self.narration = narration
+        self.tags = tags
+        self.metaLines = metaLines
+        self.metaDisplay = metaDisplay
+        self.postings = postings
+        self.rawDirective = rawDirective
+        self.isDuplicate = isDuplicate
+        self.duplicateOf = duplicateOf
+        self.isAccepted = isAccepted
+        self.isEdited = isEdited
+        self.isImported = isImported
+        self.screenshot = screenshot
+    }
 
     init(
         id: UUID = UUID(),
@@ -124,6 +165,7 @@ struct ImportDraftItem: Identifiable, Hashable, Sendable {
         self.isAccepted = !entry.isDuplicate
         self.isEdited = false
         self.isImported = false
+        self.screenshot = nil
 
         if entry.kind == "transaction" {
             self.kind = .transaction
@@ -276,9 +318,11 @@ struct LedgerImportExtractionResult: Sendable {
     var errorMessage: String?
     var errorDetails: String?
     var stderr: String
+    var screenshotImport: ScreenshotImportInfo? = nil
 }
 
-/// High-level import pipeline: stages iCloud scripts, invokes Python runtime, and builds editable drafts.
+/// High-level import pipeline: stages iCloud scripts, invokes Python runtime, falls back to
+/// on-device screenshot extraction for images when no script matches, and builds editable drafts.
 enum LedgerImportEngine {
     static func resolveConfigPath(for document: LedgerDocument, in folder: URL) -> String {
         if let configured = document.importSettings.importConfig, !configured.isEmpty {
@@ -286,6 +330,124 @@ enum LedgerImportEngine {
         }
         // Sensible fallback matching Fava's common convention when no option is explicitly set.
         return "import/import.py"
+    }
+
+    static func hasImportConfig(for document: LedgerDocument, in folder: URL) -> Bool {
+        if let configured = document.importSettings.importConfig, !configured.isEmpty {
+            return true
+        }
+        let configPath = resolveConfigPath(for: document, in: folder)
+        let base = folder.standardizedFileURL
+        let rootDir = base.appendingPathComponent(document.root, isDirectory: false)
+            .standardizedFileURL.deletingLastPathComponent()
+        let primary = rootDir.appendingPathComponent(configPath, isDirectory: false).standardizedFileURL
+        let fallback = base.appendingPathComponent(configPath, isDirectory: false).standardizedFileURL
+        return FileManager.default.fileExists(atPath: primary.path)
+            || FileManager.default.fileExists(atPath: fallback.path)
+    }
+
+    static func extractAsync(
+        file: PendingImportFile,
+        folder: URL,
+        document: LedgerDocument,
+        importerName: String? = nil,
+        decimalSeparator: String = ".",
+        runtimeOverrideURL: URL? = nil
+    ) async throws -> LedgerImportExtractionResult {
+        let isImage = ScreenshotImporter.isImageFile(file.fileURL)
+
+        if importerName == ScreenshotImporter.importerID {
+            var shot = try await Task.detached(priority: .userInitiated) {
+                try await ScreenshotImporter.extract(
+                    file: file,
+                    document: document,
+                    decimalSeparator: decimalSeparator
+                )
+            }.value
+            // Keep any configured Python importers selectable in the menu too.
+            if hasImportConfig(for: document, in: folder) {
+                let pythonImporters = (try? await Task.detached(priority: .userInitiated) {
+                    try LedgerImportEngine.identifyOnly(
+                        file: file,
+                        folder: folder,
+                        document: document,
+                        runtimeOverrideURL: runtimeOverrideURL
+                    )
+                }.value) ?? []
+                shot.importers.append(contentsOf: pythonImporters.filter { $0.name != ScreenshotImporter.importerID })
+            }
+            return shot
+        }
+
+        if isImage && importerName == nil && !hasImportConfig(for: document, in: folder) {
+            return try await Task.detached(priority: .userInitiated) {
+                try await ScreenshotImporter.extract(
+                    file: file,
+                    document: document,
+                    decimalSeparator: decimalSeparator
+                )
+            }.value
+        }
+
+        var result = try await Task.detached(priority: .userInitiated) {
+            try extract(
+                file: file,
+                folder: folder,
+                document: document,
+                importerName: importerName,
+                decimalSeparator: decimalSeparator,
+                runtimeOverrideURL: runtimeOverrideURL
+            )
+        }.value
+
+        if isImage {
+            // If no Python script matched this image automatically, fall back to on-device screenshot AI.
+            if importerName == nil && result.selectedImporter == nil && result.errorMessage == nil {
+                var shot = try await Task.detached(priority: .userInitiated) {
+                    try await ScreenshotImporter.extract(
+                        file: file,
+                        document: document,
+                        decimalSeparator: decimalSeparator
+                    )
+                }.value
+                let pythonImporters = result.importers.filter { $0.name != ScreenshotImporter.importerID }
+                shot.importers.append(contentsOf: pythonImporters)
+                return shot
+            }
+            if !result.importers.contains(where: { $0.name == ScreenshotImporter.importerID }) {
+                result.importers.append(LedgerImporterInfo(
+                    name: ScreenshotImporter.importerID,
+                    shortName: ScreenshotImporter.importerShortName,
+                    matched: false,
+                    account: nil,
+                    date: nil,
+                    filename: nil,
+                    error: nil
+                ))
+            }
+        }
+        return result
+    }
+
+    private static func identifyOnly(
+        file: PendingImportFile,
+        folder: URL,
+        document: LedgerDocument,
+        runtimeOverrideURL: URL?
+    ) throws -> [LedgerImporterInfo] {
+        let configPath = resolveConfigPath(for: document, in: folder)
+        let workspace = try LedgerFiles.stageImportWorkspace(folder: folder, configRelativePath: configPath, rootPath: document.root)
+        defer { workspace.cleanup() }
+        let response = try LedgerPythonRuntime.run(
+            action: "identify",
+            configURL: workspace.configURL,
+            ledgerRootURL: workspace.rootURL,
+            fileURL: file.fileURL,
+            importerName: nil,
+            document: document,
+            runtimeOverrideURL: runtimeOverrideURL
+        )
+        return response.importers ?? []
     }
 
     static func extract(

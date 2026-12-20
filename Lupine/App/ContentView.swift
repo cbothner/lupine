@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import PhotosUI
 import OSLog
 #if os(iOS)
 import UIKit
@@ -38,6 +39,8 @@ struct ContentView: View {
     @State private var pickingFile = false
     @State private var pickingFolder = false
     @State private var pickingImportFile = false
+    @State private var pickingScreenshot = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showingImportDirSheet = false
     @State private var pendingImport: PendingImportFile?
     @State private var activeImportStagingDir: URL?
@@ -175,6 +178,7 @@ struct ContentView: View {
                             openFile: { pickingFile = true },
                             openFolder: { pickingFolder = true },
                             openImportFile: { pickingImportFile = true },
+                            openImportScreenshot: { pickingScreenshot = true },
                             openImportDir: { showingImportDirSheet = true },
                             saveACBRoots: saveACBRoots,
                             onStatementPeriodChange: { nextRange, nextCustom in
@@ -313,13 +317,23 @@ struct ContentView: View {
             Color.clear
                 .fileImporter(
                     isPresented: $pickingImportFile,
-                    allowedContentTypes: [.pdf, .commaSeparatedText, .tabSeparatedText, .plainText, .data]
+                    allowedContentTypes: [.pdf, .commaSeparatedText, .tabSeparatedText, .plainText, .image, .data]
                 ) { result in
                     switch result {
                     case .success(let url): handleIncomingFileURL(url)
                     case .failure(let error): store.errorMessage = error.localizedDescription
                     }
                 }
+        }
+        .photosPicker(
+            isPresented: $pickingScreenshot,
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItem) { _, item in
+            guard let item else { return }
+            selectedPhotoItem = nil
+            handleIncomingPhotoItem(item)
         }
         .sheet(item: $pendingImport, onDismiss: {
             if let dir = activeImportStagingDir, pendingImport == nil {
@@ -414,6 +428,22 @@ struct ContentView: View {
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try LedgerImportInbox.stageExternalFile(at: url)
                 }.value
+                presentImport(staged)
+            } catch {
+                store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func handleIncomingPhotoItem(_ item: PhotosPickerItem) {
+        Task {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    store.errorMessage = "Could not load the selected screenshot."
+                    return
+                }
+                let ext = item.supportedContentTypes.first(where: { $0.conforms(to: .image) })?.preferredFilenameExtension ?? "png"
+                let staged = try LedgerImportInbox.stageBytes(data, filename: "screenshot.\(ext)")
                 presentImport(staged)
             } catch {
                 store.errorMessage = error.localizedDescription
@@ -579,6 +609,7 @@ private struct LedgerTab: View {
     let openFile: () -> Void
     let openFolder: () -> Void
     let openImportFile: () -> Void
+    let openImportScreenshot: () -> Void
     let openImportDir: () -> Void
     let saveACBRoots: (Set<String>) -> Void
     let onStatementPeriodChange: (LedgerRange, LedgerPeriod) -> Void
@@ -909,6 +940,7 @@ private struct LedgerTab: View {
             if store.hasSource {
                 Divider()
                 Button(action: openImportFile) { Label("Import Statement…", systemImage: "square.and.arrow.down") }
+                Button(action: openImportScreenshot) { Label("Import Screenshot…", systemImage: "photo.on.rectangle") }
                 if let dirs = store.document?.importSettings.importDirs, !dirs.isEmpty {
                     let label = dirs.count == 1 ? "Import from \(dirs[0])…" : "Import from Folder…"
                     Button {

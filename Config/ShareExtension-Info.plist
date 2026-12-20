@@ -17,6 +17,7 @@
 					OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.comma-separated-values-text"
 					OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.tab-separated-values-text"
 					OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text"
+					OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image"
 					OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url"
 					OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data"
 				).@count &gt; 0
