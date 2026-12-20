@@ -7,9 +7,10 @@ set -eu
 # - On iOS (device & simulator), installs the CPython 3.13 stdlib from
 #   Vendor/Python.xcframework and wraps/signs every lib-dynload/*.so into
 #   Frameworks/*.framework with PEP 730 .fwork/.origin markers.
+# - Skips stdlib rsync, framework wrapping, and re-signing when a stamp
+#   matches the active slice, signing identity, and xcframework metadata.
 
 RUNTIME_SRC="${PROJECT_DIR}/PythonRuntime"
-RESOURCES_DIR="${CODESIGNING_FOLDER_PATH}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:+}"
 # On iOS, resources live directly in $CODESIGNING_FOLDER_PATH.
 # On macOS, resources live in $CODESIGNING_FOLDER_PATH/Contents/Resources.
 if [ "${PLATFORM_NAME:-}" = "macosx" ]; then
@@ -19,7 +20,7 @@ else
 fi
 
 mkdir -p "${RESOURCES_DIR}/PythonRuntime"
-rsync -au --delete --exclude '__pycache__' --exclude '*.pyc' \
+rsync -au --delete --exclude '__pycache__' --exclude '*.pyc' --exclude 'AGENTS.md' \
   "${RUNTIME_SRC}/" "${RESOURCES_DIR}/PythonRuntime/"
 
 if [ "${PLATFORM_NAME:-}" != "iphoneos" ] && [ "${PLATFORM_NAME:-}" != "iphonesimulator" ]; then
@@ -52,11 +53,61 @@ if [ -z "${SLICE_ARCH}" ]; then
   exit 1
 fi
 
+PYTHON_LIBDIR=$(ls -1 "${XCFW}/lib" | grep -E '^python3\.[0-9]+$' | head -n 1)
+if [ -z "${PYTHON_LIBDIR}" ]; then
+  echo "error: No python3.* stdlib directory found in ${XCFW}/lib" >&2
+  exit 1
+fi
+
+DYNLOAD_REL="python/lib/${PYTHON_LIBDIR}/lib-dynload"
+DYNLOAD_ABS="${CODESIGNING_FOLDER_PATH}/${DYNLOAD_REL}"
+SRC_DYNLOAD="${XCFW}/${SLICE_FOLDER}/lib-${SLICE_ARCH}/${PYTHON_LIBDIR}/lib-dynload"
+TEMPLATE_PLIST="${XCFW}/build/iOS-dylib-Info-template.plist"
+
+SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+if [ -z "${SIGN_ID}" ] && [ "${CODE_SIGNING_ALLOWED:-YES}" != "NO" ]; then
+  SIGN_ID="-"
+fi
+
+STAMP_FILE="${CODESIGNING_FOLDER_PATH}/python/lib/.lupine-python-stamp"
+SRC_FP=$(
+  {
+    stat -f '%m %z %N' "${XCFW}/Info.plist"
+    if [ -d "${SRC_DYNLOAD}" ]; then
+      ls -ln "${SRC_DYNLOAD}"
+    fi
+  } | cksum | awk '{print $1 ":" $2}'
+)
+WANT_STAMP="${PYTHON_LIBDIR}|${PLATFORM_NAME}|${SLICE_FOLDER}|${SLICE_ARCH}|${PRODUCT_BUNDLE_IDENTIFIER}|${SIGN_ID}|${OTHER_CODE_SIGN_FLAGS:-}|${CODE_SIGNING_ALLOWED:-YES}|${SRC_FP}"
+
+is_prepared() {
+  [ -f "${STAMP_FILE}" ] || return 1
+  [ "$(cat "${STAMP_FILE}")" = "${WANT_STAMP}" ] || return 1
+  [ -d "${DYNLOAD_ABS}" ] || return 1
+  if [ -n "$(find "${DYNLOAD_ABS}" -name '*.so' -print -quit)" ]; then
+    return 1
+  fi
+  if ! find "${DYNLOAD_ABS}" -name '*.fwork' | while IFS= read -r fwork; do
+    target=$(cat "${fwork}")
+    [ -f "${CODESIGNING_FOLDER_PATH}/${target}" ] || exit 1
+  done; then
+    return 1
+  fi
+  return 0
+}
+
+if is_prepared; then
+  echo "Embedded Python already prepared (${PYTHON_LIBDIR}, ${SLICE_FOLDER}/${SLICE_ARCH})"
+  exit 0
+fi
+
+rm -f "${STAMP_FILE}"
 mkdir -p "${CODESIGNING_FOLDER_PATH}/python/lib"
 rsync -au --delete \
   --exclude 'libpython*.dylib' \
   --exclude '__pycache__' \
   --exclude '*.pyc' \
+  --exclude '.lupine-python-stamp' \
   "${XCFW}/lib/" "${CODESIGNING_FOLDER_PATH}/python/lib/"
 
 rsync -au \
@@ -64,16 +115,6 @@ rsync -au \
   --exclude '__pycache__' \
   --exclude '*.pyc' \
   "${XCFW}/${SLICE_FOLDER}/lib-${SLICE_ARCH}/" "${CODESIGNING_FOLDER_PATH}/python/lib/"
-
-PYTHON_LIBDIR=$(ls -1 "${CODESIGNING_FOLDER_PATH}/python/lib" | grep -E '^python3\.[0-9]+$' | head -n 1)
-DYNLOAD_REL="python/lib/${PYTHON_LIBDIR}/lib-dynload"
-DYNLOAD_ABS="${CODESIGNING_FOLDER_PATH}/${DYNLOAD_REL}"
-TEMPLATE_PLIST="${XCFW}/build/iOS-dylib-Info-template.plist"
-
-SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-}"
-if [ -z "${SIGN_ID}" ] && [ "${CODE_SIGNING_ALLOWED:-YES}" != "NO" ]; then
-  SIGN_ID="-"
-fi
 
 if [ -d "${DYNLOAD_ABS}" ]; then
   find "${DYNLOAD_ABS}" -name '*.so' | while IFS= read -r FULL_EXT; do
@@ -84,6 +125,7 @@ if [ -d "${DYNLOAD_ABS}" ]; then
     FRAMEWORK_FOLDER="Frameworks/${FULL_MODULE_NAME}.framework"
     FRAMEWORK_ABS="${CODESIGNING_FOLDER_PATH}/${FRAMEWORK_FOLDER}"
 
+    rm -rf "${FRAMEWORK_ABS}"
     mkdir -p "${FRAMEWORK_ABS}"
     cp "${TEMPLATE_PLIST}" "${FRAMEWORK_ABS}/Info.plist"
     plutil -replace CFBundleExecutable -string "${FULL_MODULE_NAME}" "${FRAMEWORK_ABS}/Info.plist"
@@ -103,4 +145,5 @@ if [ -d "${DYNLOAD_ABS}" ]; then
   done
 fi
 
+printf '%s\n' "${WANT_STAMP}" > "${STAMP_FILE}"
 echo "Prepared embedded Python (${PYTHON_LIBDIR}, ${SLICE_FOLDER}/${SLICE_ARCH})"

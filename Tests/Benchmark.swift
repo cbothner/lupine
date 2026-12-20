@@ -99,11 +99,77 @@ struct LupineBenchmark {
     }
 
     @MainActor
+    private static func runLedger(run: String, path: String) async throws {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
+            preconditionFailure("Ledger path does not exist")
+        }
+        let target = URL(fileURLWithPath: path)
+        let folder = isDirectory.boolValue ? target : target.deletingLastPathComponent()
+        let rootPath = isDirectory.boolValue ? LedgerFiles.defaultRootName : target.lastPathComponent
+
+        // Read-only: never restore bookmarks, never persist, and never call store.save.
+        // Prints only aggregate counts and timings (no paths, accounts, payees, or amounts).
+        let launchStart = now()
+        let store = LedgerStore()
+        let initMS = elapsed(since: launchStart)
+        let connectStart = now()
+        await store.connect(folder, rootPath: rootPath, remember: false)
+        let connectMS = elapsed(since: connectStart)
+        precondition(store.errorMessage == nil, "Connect failed")
+        let loaded = opened(store.document)
+        let end = loaded.transactions.map(\.date).max() ?? Date()
+        let month = LedgerPeriod(start: LedgerDates.adding(-29, to: end), end: end)
+        let all = LedgerPeriod(start: nil, end: end)
+
+        let firstReportStart = now()
+        let firstReport = LedgerReports.make(document: loaded, period: month, mode: .cost, filter: nil)
+        let firstReportMS = elapsed(since: firstReportStart)
+        let launchMS = elapsed(since: launchStart)
+        print("mode=ledger files=\(loaded.files.count) transactions=\(loaded.transactions.count) accounts=\(loaded.accounts.count) prices=\(loaded.prices.count) notices=\(loaded.notices.count)")
+        emit(run, "store_init_no_bookmark", initMS)
+        emit(run, "store_connect_coordinated_load", connectMS)
+        emit(run, "first_report_30d_cost", firstReportMS)
+        emit(run, "launch_core_to_first_report", launchMS)
+
+        let document = try measure(run, "coordinated_load_parse_booking") {
+            try LedgerFiles.load(folder: folder, rootPath: rootPath)
+        }
+        let recent = measure(run, "report_30d_cost") {
+            LedgerReports.make(document: document, period: month, mode: .cost, filter: nil)
+        }
+        let whole = measure(run, "report_all_cost") {
+            LedgerReports.make(document: document, period: all, mode: .cost, filter: nil)
+        }
+        let market = measure(run, "report_all_market") {
+            LedgerReports.make(document: document, period: all, mode: .market, filter: nil)
+        }
+        print("run=\(run) report_rows=\(rows(recent)),\(rows(whole)),\(rows(market))")
+
+        let revisionBefore = store.revision
+        let refreshStart = now()
+        await store.refresh()
+        let refreshMS = elapsed(since: refreshStart)
+        precondition(store.errorMessage == nil, "Refresh failed")
+        emit(run, "unchanged_store_refresh", refreshMS)
+        print("run=\(run) unchanged_refresh_revision_delta=\(store.revision - revisionBefore)")
+        let refreshed = measure(run, "report_after_unchanged_refresh_uncached") {
+            LedgerReports.make(document: opened(store.document), period: month, mode: .cost, filter: nil)
+        }
+        precondition(rows(refreshed) == rows(firstReport))
+    }
+
+    @MainActor
     static func main() async throws {
         // Preserve phase output if a correctness guard aborts an optimized run.
         setbuf(stdout, nil)
-        precondition(CommandLine.arguments.count == 2, "Run through scripts/benchmark-lupine.sh")
-        let run = CommandLine.arguments[1]
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.count == 3, args[1] == "--ledger" {
+            try await runLedger(run: args[0], path: args[2])
+            return
+        }
+        precondition(args.count == 1, "Run through scripts/benchmark-lupine.sh")
+        let run = args[0]
         // No caller-supplied ledger path. Only this newly created, synthetic folder is opened.
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("ledger-benchmark-\(UUID().uuidString)", isDirectory: true)

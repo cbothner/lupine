@@ -7,11 +7,12 @@ usage() {
 Usage: sh scripts/check-lupine.sh [options]
 
 Options:
-  --only <suites>   Run only the named check suite(s), comma-separated (e.g. budget,store)
-  --list            List available check suites and exit
-  --no-ios, --fast  Skip type-checking all Lupine/*.swift against the iOS 17.0 Simulator SDK
-  --xcode           Also run a Debug iOS Simulator xcodebuild check
-  -h, --help        Show this help
+  --only <suites>     Run only the named check suite(s), comma-separated (e.g. budget,store)
+  --list              List available check suites and exit
+  --no-ios, --fast    Skip type-checking Lupine/ and LupineShareExtension/ against the iOS 17.0 Simulator SDK
+  --xcode             Also run a Debug iOS Simulator xcodebuild check
+  --disable-sandbox   Pass -disable-sandbox to swiftc (disables only nested macro plugin sandboxing)
+  -h, --help          Show this help
 EOF
 }
 
@@ -19,6 +20,10 @@ run_ios=1
 run_xcode=0
 list_only=0
 only_suites=""
+disable_sandbox=0
+if [ "${LUPINE_SWIFTC_DISABLE_SANDBOX:-0}" = "1" ]; then
+  disable_sandbox=1
+fi
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -56,6 +61,10 @@ while [ "$#" -gt 0 ]; do
       run_xcode=1
       shift
       ;;
+    --disable-sandbox)
+      disable_sandbox=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -85,17 +94,24 @@ export TZ=UTC
 export LC_ALL=en_US.UTF-8
 
 swift_sources=$(find Lupine -type f -name '*.swift' | LC_ALL=C sort)
+share_sources=$(find LupineShareExtension -type f -name '*.swift' | LC_ALL=C sort)
 
 ios_pid=""
 ios_count=0
+share_pid=""
+share_count=0
 if [ "$run_ios" -eq 1 ]; then
+  ios_sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+  ios_arch=$(uname -m)
+
   set --
   for src in $swift_sources; do
     ios_count=$((ios_count + 1))
     set -- "$@" "$src"
   done
-  ios_sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
-  ios_arch=$(uname -m)
+  if [ "$disable_sandbox" -eq 1 ]; then
+    set -- -disable-sandbox "$@"
+  fi
   (
     xcrun swiftc -typecheck \
       -sdk "$ios_sdk" \
@@ -110,6 +126,32 @@ if [ "$run_ios" -eq 1 ]; then
       "$@"
   ) >"$work/ios.log" 2>&1 &
   ios_pid=$!
+
+  if [ -n "$share_sources" ]; then
+    set --
+    for src in $share_sources; do
+      share_count=$((share_count + 1))
+      set -- "$@" "$src"
+    done
+    if [ "$disable_sandbox" -eq 1 ]; then
+      set -- -disable-sandbox "$@"
+    fi
+    (
+      xcrun swiftc -typecheck \
+        -sdk "$ios_sdk" \
+        -target "${ios_arch}-apple-ios17.0-simulator" \
+        -application-extension \
+        -D DEBUG \
+        -swift-version 5 \
+        -enable-upcoming-feature MemberImportVisibility \
+        -enable-upcoming-feature NonisolatedNonsendingByDefault \
+        -enable-upcoming-feature InferIsolatedConformances \
+        -warnings-as-errors \
+        -module-cache-path "$cache_root/ios" \
+        "$@"
+    ) >"$work/share.log" 2>&1 &
+    share_pid=$!
+  fi
 fi
 
 set --
@@ -121,6 +163,9 @@ done
 for test_file in Tests/*Checks.swift; do
   set -- "$@" "$test_file"
 done
+if [ "$disable_sandbox" -eq 1 ]; then
+  set -- -disable-sandbox "$@"
+fi
 
 mac_status=0
 if xcrun swiftc \
@@ -142,6 +187,42 @@ else
   mac_status=$?
 fi
 
+bench_status=0
+if [ "$list_only" -eq 0 ] && [ -z "$only_suites" ] && [ -f Tests/Benchmark.swift ]; then
+  set -- \
+    Lupine/Ledger/Models.swift \
+    Lupine/Ledger/Beancount.swift \
+    Lupine/Ledger/Booking.swift \
+    Lupine/Ledger/Reports.swift \
+    Lupine/Ledger/PriceBook.swift \
+    Lupine/Ledger/PriceUpdater.swift \
+    Lupine/Ledger/ACB.swift \
+    Lupine/Ledger/Budget.swift \
+    Lupine/Ledger/BudgetEditor.swift \
+    Lupine/Ledger/Draft.swift \
+    Lupine/Ledger/Files.swift \
+    Lupine/Ledger/SampleLedger.swift \
+    Lupine/App/LedgerStore.swift \
+    Tests/Benchmark.swift
+  if [ "$disable_sandbox" -eq 1 ]; then
+    set -- -disable-sandbox "$@"
+  fi
+  if xcrun swiftc -typecheck \
+    -swift-version 5 \
+    -enable-upcoming-feature MemberImportVisibility \
+    -enable-upcoming-feature NonisolatedNonsendingByDefault \
+    -enable-upcoming-feature InferIsolatedConformances \
+    -warnings-as-errors \
+    -module-cache-path "$cache_root/mac" \
+    "$@" >"$work/bench.log" 2>&1; then
+    echo "  [PASS] benchmark-typecheck (Tests/Benchmark.swift)"
+  else
+    bench_status=$?
+    echo "  [FAIL] benchmark-typecheck:" >&2
+    cat "$work/bench.log" >&2
+  fi
+fi
+
 ios_status=0
 if [ -n "$ios_pid" ]; then
   if wait "$ios_pid"; then
@@ -150,6 +231,17 @@ if [ -n "$ios_pid" ]; then
     ios_status=$?
     echo "  [FAIL] ios-typecheck:" >&2
     cat "$work/ios.log" >&2
+  fi
+fi
+
+share_status=0
+if [ -n "$share_pid" ]; then
+  if wait "$share_pid"; then
+    echo "  [PASS] share-ext-typecheck ($share_count LupineShareExtension/**/*.swift, iOS 17.0 simulator)"
+  else
+    share_status=$?
+    echo "  [FAIL] share-ext-typecheck:" >&2
+    cat "$work/share.log" >&2
   fi
 fi
 
@@ -165,6 +257,6 @@ if [ "$run_xcode" -eq 1 ]; then
   fi
 fi
 
-if [ "$mac_status" -ne 0 ] || [ "$ios_status" -ne 0 ] || [ "$xcode_status" -ne 0 ]; then
+if [ "$mac_status" -ne 0 ] || [ "$ios_status" -ne 0 ] || [ "$share_status" -ne 0 ] || [ "$bench_status" -ne 0 ] || [ "$xcode_status" -ne 0 ]; then
   exit 1
 fi
