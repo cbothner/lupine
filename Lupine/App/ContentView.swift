@@ -694,6 +694,8 @@ private struct LedgerTab: View {
                             reports: reports,
                             today: today,
                             isActive: isActive,
+                            acbRoots: acbRoots,
+                            saveACBRoots: saveACBRoots,
                             open: { tx, format in
                                 openTransaction(tx, format: format, source: route.scope.source)
                             },
@@ -931,31 +933,14 @@ private struct LedgerTab: View {
     }
 
     private var valuation: some View {
-        Menu {
-            ForEach(LedgerValueMode.allCases) { option in
-                Button { mode = option; chartCurrency = nil; balanceCurrencies = nil } label: {
-                    if mode == option { Label(option.rawValue, systemImage: "checkmark") } else { Text(option.rawValue) }
-                }
-            }
-            if mode == .market {
-                Section("Gain basis") {
-                    let lots = store.document.map { "Lots (\($0.booking.method))" } ?? "Lots"
-                    Button { gainBasis = .lots } label: {
-                        if gainBasis == .lots { Label(lots, systemImage: "checkmark") } else { Text(lots) }
-                    }
-                    Button {
-                        if acbRoots.isEmpty { sheet = .acbAccounts } else { gainBasis = .acb }
-                    } label: {
-                        if gainBasis == .acb { Label("Canadian ACB", systemImage: "checkmark") } else { Text("Canadian ACB") }
-                    }
-                    Button { sheet = .acbAccounts } label: { Label("ACB Accounts…", systemImage: "list.bullet") }
-                }
-            }
-        } label: {
-            LedgerFilterChip(title: mode == .market && gainBasis == .acb ? "Market · ACB" : mode.rawValue, symbol: "scale.3d")
-        }
-        .ledgerInlineMenu()
-        .accessibilityLabel("Display: \(request.scope.modeLabel)")
+        LedgerModeMenu(
+            mode: $mode,
+            gainBasis: $gainBasis,
+            bookingMethod: store.document?.booking.method,
+            acbRoots: acbRoots,
+            openACBAccounts: { sheet = .acbAccounts },
+            onSelectMode: { chartCurrency = nil; balanceCurrencies = nil }
+        )
     }
 
     @ViewBuilder private func statement(_ report: LedgerReport, scope: ReportScope) -> some View {
@@ -1286,6 +1271,47 @@ private struct LedgerPeriodMenu: View {
     }
 }
 
+private struct LedgerModeMenu: View {
+    @Binding var mode: LedgerValueMode
+    @Binding var gainBasis: LedgerGainBasis
+    var bookingMethod: String?
+    var acbRoots: Set<String>
+    var openACBAccounts: () -> Void
+    var onSelectMode: (() -> Void)? = nil
+
+    var body: some View {
+        let label = mode == .market ? "Market · \(gainBasis.rawValue)" : mode.label
+        Menu {
+            ForEach(LedgerValueMode.allCases) { option in
+                Button {
+                    mode = option
+                    onSelectMode?()
+                } label: {
+                    if mode == option { Label(option.rawValue, systemImage: "checkmark") } else { Text(option.rawValue) }
+                }
+            }
+            if mode == .market {
+                Section("Gain basis") {
+                    let lots = bookingMethod.map { "Lots (\($0))" } ?? "Lots"
+                    Button { gainBasis = .lots } label: {
+                        if gainBasis == .lots { Label(lots, systemImage: "checkmark") } else { Text(lots) }
+                    }
+                    Button {
+                        if acbRoots.isEmpty { openACBAccounts() } else { gainBasis = .acb }
+                    } label: {
+                        if gainBasis == .acb { Label("Canadian ACB", systemImage: "checkmark") } else { Text("Canadian ACB") }
+                    }
+                    Button(action: openACBAccounts) { Label("ACB Accounts…", systemImage: "list.bullet") }
+                }
+            }
+        } label: {
+            LedgerFilterChip(title: mode == .market && gainBasis == .acb ? "Market · ACB" : mode.rawValue, symbol: "scale.3d")
+        }
+        .ledgerInlineMenu()
+        .accessibilityLabel("Display: \(label)")
+    }
+}
+
 private struct LedgerFilterChip: View {
     var title: String
     var symbol: String
@@ -1310,13 +1336,18 @@ private struct AccountPage: View {
     let reports: ReportBuilder
     let today: Date
     let isActive: Bool
+    let acbRoots: Set<String>
+    let saveACBRoots: (Set<String>) -> Void
     let open: (LedgerTransaction, LedgerFormat) -> Void
     let jumpToAccount: (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void
     let duplicate: (LedgerTransaction) -> Void
     let openFolder: () -> Void
     @State private var range: LedgerRange
     @State private var custom: LedgerPeriod
+    @State private var mode: LedgerValueMode
+    @State private var gainBasis: LedgerGainBasis
     @State private var pickingDates = false
+    @State private var pickingACB = false
     @State private var snapshot: ReportSnapshot?
     @State private var anchor: Date?
     @State private var didApplyFocus = false
@@ -1324,6 +1355,8 @@ private struct AccountPage: View {
 
     init(route: AccountRoute, store: LedgerStore, reports: ReportBuilder,
          today: Date, isActive: Bool,
+         acbRoots: Set<String>,
+         saveACBRoots: @escaping (Set<String>) -> Void,
          open: @escaping (LedgerTransaction, LedgerFormat) -> Void,
          jumpToAccount: @escaping (String, LedgerTransaction, ReportScope, LedgerRange, LedgerPeriod) -> Void,
          duplicate: @escaping (LedgerTransaction) -> Void,
@@ -1333,12 +1366,16 @@ private struct AccountPage: View {
         self.reports = reports
         self.today = today
         self.isActive = isActive
+        self.acbRoots = acbRoots
+        self.saveACBRoots = saveACBRoots
         self.open = open
         self.jumpToAccount = jumpToAccount
         self.duplicate = duplicate
         self.openFolder = openFolder
         _range = State(initialValue: route.range)
         _custom = State(initialValue: route.custom)
+        _mode = State(initialValue: route.scope.mode)
+        _gainBasis = State(initialValue: route.scope.basis)
     }
 
     private var balance: Bool { route.balance }
@@ -1351,7 +1388,11 @@ private struct AccountPage: View {
     }
 
     private var request: ReportRequest {
+        let basis: LedgerGainBasis = mode == .market ? gainBasis : .lots
         var scope = route.scope
+        scope.mode = mode
+        scope.basis = basis
+        scope.acbRoots = basis == .acb ? acbRoots : []
         scope.period = period
         scope.chartCadence = balance ? .monthly : range.chartCadence(for: period)
         return .init(scope: scope, revision: store.revision, account: route.path)
@@ -1366,38 +1407,35 @@ private struct AccountPage: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if balance {
-                            LedgerAccountPath(path: route.path)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(LedgerStyle.muted)
-                                .padding(.horizontal, LedgerStyle.margin)
-                                .padding(.vertical, 6)
-                        } else {
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) {
-                                    periodMenu.fixedSize()
-                                    Spacer(minLength: 4)
-                                    LedgerAccountPath(path: route.path)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(LedgerStyle.muted)
-                                        .fixedSize()
-                                }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    periodMenu
-                                    LedgerAccountPath(path: route.path)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(LedgerStyle.muted)
-                                }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                if !balance { periodMenu.fixedSize() }
+                                modeMenu.fixedSize()
+                                Spacer(minLength: 4)
+                                LedgerAccountPath(path: route.path)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(LedgerStyle.muted)
+                                    .fixedSize()
                             }
-                            .padding(.horizontal, LedgerStyle.margin)
-                            .padding(.vertical, 6)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    if !balance { periodMenu }
+                                    modeMenu
+                                    Spacer(minLength: 0)
+                                }
+                                LedgerAccountPath(path: route.path)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(LedgerStyle.muted)
+                            }
                         }
+                        .padding(.horizontal, LedgerStyle.margin)
+                        .padding(.vertical, 6)
                         LedgerRule()
                         if let report {
                             let sign = store.document?.category(of: route.path)?.displaySign ?? 1
                             AccountSummary(row: report.account(at: route.path), balance: balance, sign: sign,
                                            period: activePeriod, preferred: report.preferredCurrency,
-                                           modeLabel: route.scope.modeLabel)
+                                           modeLabel: activeScope.modeLabel)
                             LedgerRegister(
                                 days: report.journal,
                                 today: today,
@@ -1449,6 +1487,14 @@ private struct AccountPage: View {
         .sheet(isPresented: $pickingDates) {
             DateRangeSheet(initial: custom) { value in custom = value; range = .custom }
         }
+        .sheet(isPresented: $pickingACB) {
+            if let document = store.document {
+                ACBAccountsSheet(document: document, initial: acbRoots.isEmpty ? LedgerACB.suggestedAccounts(in: document) : acbRoots) { selected in
+                    saveACBRoots(selected)
+                    gainBasis = .acb
+                }
+            }
+        }
         .onChange(of: range) { _, _ in anchor = nil; highlightedTransactionID = nil }
         .onChange(of: custom) { _, _ in anchor = nil; highlightedTransactionID = nil }
         .task(id: isActive && route.scope.source == store.sourceID && store.document != nil ? request : nil) {
@@ -1472,6 +1518,16 @@ private struct AccountPage: View {
             restoreAnchor(&anchor, days: report.journal)
             snapshot = .init(request: request, value: report)
         }
+    }
+
+    private var modeMenu: some View {
+        LedgerModeMenu(
+            mode: $mode,
+            gainBasis: $gainBasis,
+            bookingMethod: store.document?.booking.method,
+            acbRoots: acbRoots,
+            openACBAccounts: { pickingACB = true }
+        )
     }
 
     private var periodMenu: some View {
