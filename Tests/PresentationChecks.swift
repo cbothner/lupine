@@ -15,6 +15,35 @@ struct PresentationChecks {
                   "The nearest surviving day wins regardless of direction")
         try check(LedgerJournalAnchor.fallback(for: day, surviving: []) == nil,
                   "An empty journal has no replacement target")
+        let d1 = LedgerDates.parse("2025-02-01")!
+        let d2 = LedgerDates.parse("2025-02-03")!
+        let d3 = LedgerDates.parse("2025-02-07")!
+        let journalDates = [d3, d2, d1]
+        try check(LedgerJournalAnchor.target(for: d2, in: journalDates) == d2,
+                  "Jump target returns an exact matching journal day")
+        try check(LedgerJournalAnchor.target(for: d2.addingTimeInterval(3600 * 14), in: journalDates) == d2,
+                  "Jump target normalizes non-midnight times to the start of the day")
+        try check(LedgerJournalAnchor.target(for: LedgerDates.parse("2025-02-02")!, in: journalDates) == d1,
+                  "Jump target prefers the older day on an equal-distance tie")
+        try check(LedgerJournalAnchor.target(for: LedgerDates.parse("2025-02-06")!, in: journalDates) == d3,
+                  "Jump target selects the nearest day regardless of direction")
+        try check(LedgerJournalAnchor.target(for: LedgerDates.parse("2024-12-01")!, in: journalDates) == d1 &&
+                  LedgerJournalAnchor.target(for: LedgerDates.parse("2026-01-01")!, in: journalDates) == d3,
+                  "Out-of-range jump targets clamp to the oldest or newest journal day")
+        try check(LedgerJournalAnchor.target(for: d2, in: []) == nil,
+                  "Jump target returns nil for an empty journal")
+        try check(LedgerJournalAnchor.targetOnOrBefore(for: d2, in: journalDates) == d2,
+                  "Range-end target returns an exact matching journal day")
+        try check(LedgerJournalAnchor.targetOnOrBefore(for: d2.addingTimeInterval(3600 * 14), in: journalDates) == d2,
+                  "Range-end target normalizes non-midnight times to the start of the day")
+        try check(LedgerJournalAnchor.targetOnOrBefore(for: LedgerDates.parse("2025-02-06")!, in: journalDates) == d2,
+                  "Range-end target picks the latest day on or before the end even when a future day is closer")
+        try check(LedgerJournalAnchor.targetOnOrBefore(for: LedgerDates.parse("2024-12-01")!, in: journalDates) == d1,
+                  "Range-end target falls back to the oldest day when all entries are later")
+        try check(LedgerJournalAnchor.targetOnOrBefore(for: LedgerDates.parse("2026-01-01")!, in: journalDates) == d3,
+                  "Range-end target returns the newest day when the range end is past the journal")
+        try check(LedgerJournalAnchor.targetOnOrBefore(for: d2, in: []) == nil,
+                  "Range-end target returns nil for an empty journal")
         try accountQueries()
         try balanceAssertionRegisterChecks()
         try transactionSummaries()

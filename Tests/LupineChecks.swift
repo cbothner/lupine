@@ -602,6 +602,15 @@ struct LupineChecks {
                   custom.exactCalendarYear == nil &&
                   LedgerPeriod(start: nil, end: year2023.end).exactCalendarYear == nil,
                   "calendarYear and exactCalendarYear match full calendar years cleanly")
+        let feb2024 = try require(LedgerPeriod.calendarMonth(containing: LedgerDates.parse("2024-02-15")!), "calendarMonth constructs a full leap month")
+        try check(feb2024.start.map(LedgerDates.iso) == "2024-02-01" &&
+                  LedgerDates.iso(feb2024.end) == "2024-02-29" &&
+                  feb2024.exactCalendarMonth.map(LedgerDates.iso) == "2024-02-01" &&
+                  LedgerRange.custom.chartCadence(for: feb2024) == .daily &&
+                  year2023.exactCalendarMonth == nil &&
+                  custom.exactCalendarMonth == nil &&
+                  LedgerPeriod(start: nil, end: feb2024.end).exactCalendarMonth == nil,
+                  "calendarMonth and exactCalendarMonth match full calendar months with daily cadence")
     }
 
     static func transactionEntry() throws {

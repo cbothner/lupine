@@ -14,6 +14,7 @@ struct LedgerRegister: View {
     var bounded: Bool = true
     var canWrite: Bool
     var highlightedTransactionID: String? = nil
+    var highlightedDate: Date? = nil
     var open: (LedgerTransaction) -> Void
     var jumpToAccount: ((String, LedgerTransaction) -> Void)? = nil
     var duplicate: ((LedgerTransaction) -> Void)? = nil
@@ -87,20 +88,26 @@ struct LedgerRegister: View {
     private func dateHeading(_ date: Date) -> some View {
         let dateStyle = Date.FormatStyle.dateTime.month(.abbreviated).day()
         let showYear = !LedgerDates.calendar.isDate(date, equalTo: today, toGranularity: .year)
+        let highlighted = highlightedDate == date
         return VStack(spacing: 0) {
             LedgerRule()
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(date.formatted(showYear ? dateStyle.year() : dateStyle))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(LedgerStyle.ink)
+                    .foregroundStyle(highlighted ? LedgerStyle.accent : LedgerStyle.ink)
                 Text(date.formatted(.dateTime.weekday(.abbreviated)))
                     .font(.caption)
-                    .foregroundStyle(LedgerStyle.faint)
+                    .foregroundStyle(highlighted ? LedgerStyle.accent.opacity(0.8) : LedgerStyle.faint)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, LedgerStyle.margin)
             .padding(.vertical, 5)
-            .background(LedgerStyle.surface)
+            .background {
+                LedgerStyle.surface
+                if highlighted {
+                    LedgerStyle.accent.opacity(0.14)
+                }
+            }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(date.formatted(.dateTime.weekday(.wide).year().month(.wide).day()))
             .accessibilityAddTraits(.isHeader)
@@ -682,6 +689,140 @@ struct TransactionSheet: View {
             .frame(maxWidth: 620)
             .frame(maxWidth: .infinity)
         }
+    }
+}
+
+struct JournalJumpDateSheet: View {
+    private let dates: [Date]
+    private let entryCounts: [Date: Int]
+    private let oldest: Date
+    private let newest: Date
+    private let todayStart: Date
+    private let onJump: (Date) -> Void
+    @State private var selected: Date
+    @Environment(\.dismiss) private var dismiss
+
+    init(days: [LedgerJournalDay], initialDate: Date?, today: Date, onJump: @escaping (Date) -> Void) {
+        let extracted = days.map(\.date)
+        var counts: [Date: Int] = [:]
+        counts.reserveCapacity(days.count)
+        for day in days {
+            counts[day.date] = day.rows.count + day.assertions.count
+        }
+        let todayStart = LedgerDates.calendar.startOfDay(for: today)
+        let oldest = extracted.min() ?? todayStart
+        let newest = extracted.max() ?? todayStart
+        let candidate = initialDate.map { LedgerDates.calendar.startOfDay(for: $0) } ?? newest
+        let clamped = min(max(candidate, oldest), newest)
+
+        self.dates = extracted
+        self.entryCounts = counts
+        self.oldest = oldest
+        self.newest = newest
+        self.todayStart = todayStart
+        self.onJump = onJump
+        _selected = State(initialValue: clamped)
+    }
+
+    private var dateRange: ClosedRange<Date> { oldest...newest }
+
+    private var selectedDay: Date {
+        LedgerDates.calendar.startOfDay(for: selected)
+    }
+
+    private var resolvedTarget: Date? {
+        LedgerJournalAnchor.target(for: selectedDay, in: dates)
+    }
+
+    var body: some View {
+        let selectedDay = selectedDay
+        let target = resolvedTarget
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    if oldest != newest {
+                        HStack(spacing: 8) {
+                            quickJumpButton("Latest", date: newest)
+                            if dateRange.contains(todayStart), todayStart != newest, todayStart != oldest {
+                                quickJumpButton("Today", date: todayStart)
+                            }
+                            quickJumpButton("Oldest", date: oldest)
+                            Spacer(minLength: 0)
+                        }
+                    }
+
+                    DatePicker("Date", selection: $selected, in: dateRange, displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                        .labelsHidden()
+                        .environment(\.calendar, LedgerDates.calendar)
+                        .environment(\.timeZone, LedgerDates.calendar.timeZone)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .ledgerPanel(radius: 12)
+
+                    if let target {
+                        Text(statusMessage(selectedDay: selectedDay, target: target))
+                            .font(.footnote)
+                            .foregroundStyle(entryCounts[selectedDay] != nil ? LedgerStyle.muted : LedgerStyle.accent)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, LedgerStyle.margin)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+            }
+            .scrollIndicators(.hidden)
+            .background(LedgerStyle.background.ignoresSafeArea())
+            .ledgerNavigationTitle("Jump to Date")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Jump") {
+                        onJump(selectedDay)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(target == nil)
+                    .accessibilityLabel(target.map { "Jump to \($0.ledgerDayLabel)" } ?? "Jump")
+                }
+            }
+        }
+        .tint(LedgerStyle.accent)
+        .presentationDetents([.height(540), .large])
+    }
+
+    private func statusMessage(selectedDay: Date, target: Date) -> String {
+        if let count = entryCounts[selectedDay] {
+            return "\(count) \(count == 1 ? "entry" : "entries") on \(selectedDay.ledgerDayLabel)"
+        }
+        return "No entries on \(selectedDay.ledgerDayLabel). Jumps to \(target.ledgerDayLabel)."
+    }
+
+    private func quickJumpButton(_ title: String, date: Date) -> some View {
+        let active = selectedDay == date
+        return Button {
+            selected = date
+        } label: {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(active ? LedgerStyle.accent : LedgerStyle.ink)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(active ? LedgerStyle.accentTint : LedgerStyle.surface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(active ? LedgerStyle.accent.opacity(0.4) : LedgerStyle.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+                .contentShape(Rectangle().inset(by: -4))
+        }
+        .buttonStyle(LedgerPress())
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityHint("Selects \(date.ledgerDayLabel).")
     }
 }
 

@@ -50,6 +50,7 @@ struct ContentView: View {
     @State private var statementBalanceCurrencies: Set<String>?
     @State private var budgetMonth: LedgerYearMonth?
     @State private var budgetCurrency: String?
+    @State private var pendingJournalJump: JournalJumpTarget?
     @State private var pushedTabs: (source: Int, tabs: Set<Tab>) = (0, [])
     @State private var priceUpdateTask: Task<Void, Never>?
     @State private var priceUpdateSourceID: Int?
@@ -170,11 +171,31 @@ struct ContentView: View {
                             balanceCurrencies: $statementBalanceCurrencies,
                             budgetMonth: $budgetMonth,
                             budgetCurrency: $budgetCurrency,
+                            pendingJournalJump: $pendingJournalJump,
                             openFile: { pickingFile = true },
                             openFolder: { pickingFolder = true },
                             openImportFile: { pickingImportFile = true },
                             openImportDir: { showingImportDirSheet = true },
                             saveACBRoots: saveACBRoots,
+                            onStatementPeriodChange: { nextRange, nextCustom in
+                                let nextPeriod = resolvedPeriod(range: nextRange, custom: nextCustom, today: today, document: store.document)
+                                pendingJournalJump = JournalJumpTarget(
+                                    id: UUID(),
+                                    date: nextPeriod.end,
+                                    source: boundSourceID,
+                                    match: .onOrBefore
+                                )
+                            },
+                            onJumpToJournalDate: { date in
+                                pendingJournalJump = JournalJumpTarget(
+                                    id: UUID(),
+                                    date: date,
+                                    source: boundSourceID,
+                                    match: .onOrBefore,
+                                    popsToRoot: true
+                                )
+                                tab = .journal
+                            },
                             onPathEmptyChange: { empty in
                                 setTabPushed(!empty, tab: item, sourceID: boundSourceID)
                             }
@@ -194,6 +215,7 @@ struct ContentView: View {
             statementBalanceCurrencies = nil
             budgetMonth = nil
             budgetCurrency = nil
+            pendingJournalJump = nil
             if pushedTabs.source != nextSource { pushedTabs = (nextSource, []) }
             reports.prune { $0.scope.source == nextSource }
             journalBuilder.prune { $0.source == nextSource }
@@ -511,6 +533,24 @@ private struct BudgetRequest: Hashable, Sendable {
 private typealias BudgetBuilder = LedgerAsyncBuilder<BudgetRequest, LedgerBudgetReport>
 private typealias BudgetSnapshot = BudgetBuilder.Snapshot
 
+private struct JournalJumpTarget: Equatable {
+    enum Match: Equatable {
+        case nearest
+        case onOrBefore
+    }
+
+    var id: UUID
+    var date: Date
+    var source: Int
+    var match: Match
+    var popsToRoot = false
+}
+
+private struct JournalJumpTaskKey: Equatable {
+    var jump: JournalJumpTarget?
+    var ready: Bool
+}
+
 private func resolvedPeriod(range: LedgerRange, custom: LedgerPeriod, today: Date, document: LedgerDocument?) -> LedgerPeriod {
     let end = range == .all
         ? max(today, max(document?.transactions.last?.date ?? today, document?.balanceAssertions.last?.date ?? today))
@@ -535,15 +575,19 @@ private struct LedgerTab: View {
     @Binding var balanceCurrencies: Set<String>?
     @Binding var budgetMonth: LedgerYearMonth?
     @Binding var budgetCurrency: String?
+    @Binding var pendingJournalJump: JournalJumpTarget?
     let openFile: () -> Void
     let openFolder: () -> Void
     let openImportFile: () -> Void
     let openImportDir: () -> Void
     let saveACBRoots: (Set<String>) -> Void
+    let onStatementPeriodChange: (LedgerRange, LedgerPeriod) -> Void
+    let onJumpToJournalDate: (Date) -> Void
     let onPathEmptyChange: (Bool) -> Void
 
     private enum Sheet: Identifiable {
         case add(account: String?, source: Int), addBalance(account: String?, source: Int), dates, notices, acbAccounts
+        case jumpToDate(source: Int)
         case duplicate(LedgerTransaction, source: Int)
         case transaction(LedgerTransaction, format: LedgerFormat, source: Int)
         case budgetEdit(LedgerBudgetEnvelope, LedgerBudgetMonth, LedgerBudgetReport, source: Int)
@@ -554,6 +598,7 @@ private struct LedgerTab: View {
             case .addBalance: "add-balance"
             case .duplicate(let tx, _): "duplicate:\(tx.id)"
             case .dates: "dates"
+            case .jumpToDate: "jump-to-date"
             case .notices: "notices"
             case .acbAccounts: "acb-accounts"
             case .transaction(let tx, _, _): tx.id
@@ -566,6 +611,8 @@ private struct LedgerTab: View {
     @State private var disclosure: [String: Bool] = [:]
     @State private var sheet: Sheet?
     @State private var journalAnchor: Date?
+    @State private var queuedJournalJump: JournalJumpTarget?
+    @State private var highlightedJournalDate: Date?
 
     private var period: LedgerPeriod {
         resolvedPeriod(range: range, custom: custom, today: today, document: store.document)
@@ -626,6 +673,17 @@ private struct LedgerTab: View {
                             }
                         }
                     }
+                    if tab == .journal, let days = presentedJournal?.value, !days.isEmpty {
+                        ToolbarItem {
+                            Button { sheet = .jumpToDate(source: store.sourceID) } label: {
+                                Label("Jump to date", systemImage: "calendar")
+                                    .labelStyle(.iconOnly)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityHint("Opens a calendar to scroll to a date in the journal.")
+                        }
+                    }
                     ToolbarItem(placement: .primaryAction) { addButton(nil, source: store.sourceID) }
                 }
                 .navigationDestination(for: AccountRoute.self) { route in
@@ -652,7 +710,13 @@ private struct LedgerTab: View {
                     }
                 }
         }
-        .sheet(item: $sheet, content: sheetView)
+        .sheet(item: $sheet, onDismiss: {
+            if let jump = queuedJournalJump {
+                queuedJournalJump = nil
+                guard jump.source == store.sourceID else { return }
+                pendingJournalJump = jump
+            }
+        }, content: sheetView)
         .onChange(of: path.isEmpty) { _, isEmpty in
             LedgerDiagnostics.shared.record("TAB[\(tab.rawValue)] onChange(path.isEmpty)=\(isEmpty) src=\(store.sourceID)")
             onPathEmptyChange(isEmpty)
@@ -660,6 +724,11 @@ private struct LedgerTab: View {
         .onChange(of: presentedJournal?.request, initial: true) { _, _ in
             if tab == .journal, let days = presentedJournal?.value {
                 restoreAnchor(&journalAnchor, days: days)
+            }
+        }
+        .onChange(of: pendingJournalJump, initial: true) { _, next in
+            if tab == .journal, let next, next.source == store.sourceID, next.popsToRoot, !path.isEmpty {
+                path = []
             }
         }
     }
@@ -713,31 +782,67 @@ private struct LedgerTab: View {
                     .refreshable { await store.refresh() }
                 }
             } else if tab == .journal {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if let presentedJournal, let document = store.document {
-                            LedgerRegister(
-                                days: presentedJournal.value,
-                                today: today,
-                                preferredCurrency: document.operatingCurrencies.first ?? "CAD",
-                                bounded: false,
-                                canWrite: store.canWrite,
-                                open: {
-                                    openTransaction($0, format: document.presentation.format, source: presentedJournal.request.source)
-                                },
-                                jumpToAccount: { targetAccount, tx in
-                                    jumpFromJournal(to: targetAccount, transaction: tx, source: presentedJournal.request.source)
-                                },
-                                duplicate: { tx in
-                                    duplicateTransaction(tx, source: presentedJournal.request.source)
-                                }
-                            )
-                        } else { openingPanel }
+                let jumpReady = isActive && path.isEmpty && presentedJournal?.request == journalRequest
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if let presentedJournal, let document = store.document {
+                                LedgerRegister(
+                                    days: presentedJournal.value,
+                                    today: today,
+                                    preferredCurrency: document.operatingCurrencies.first ?? "CAD",
+                                    bounded: false,
+                                    canWrite: store.canWrite,
+                                    highlightedDate: highlightedJournalDate,
+                                    open: {
+                                        openTransaction($0, format: document.presentation.format, source: presentedJournal.request.source)
+                                    },
+                                    jumpToAccount: { targetAccount, tx in
+                                        jumpFromJournal(to: targetAccount, transaction: tx, source: presentedJournal.request.source)
+                                    },
+                                    duplicate: { tx in
+                                        duplicateTransaction(tx, source: presentedJournal.request.source)
+                                    }
+                                )
+                            } else { openingPanel }
+                        }
+                        .scrollTargetLayout()
+                        .ledgerReadableColumn()
                     }
-                    .scrollTargetLayout()
-                    .ledgerReadableColumn()
+                    .scrollPosition(id: $journalAnchor, anchor: .top)
+                    .task(id: JournalJumpTaskKey(jump: jumpReady ? pendingJournalJump : nil, ready: jumpReady)) {
+                        guard jumpReady, let jump = pendingJournalJump else { return }
+                        if jump.source == store.sourceID, let days = presentedJournal?.value {
+                            let dates = days.map(\.date)
+                            let target: Date? = switch jump.match {
+                            case .nearest: LedgerJournalAnchor.target(for: jump.date, in: dates)
+                            case .onOrBefore: LedgerJournalAnchor.targetOnOrBefore(for: jump.date, in: dates)
+                            }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            if let target {
+                                proxy.scrollTo(target, anchor: .top)
+                                await Task.yield()
+                                guard !Task.isCancelled else { return }
+                                proxy.scrollTo(target, anchor: .top)
+                                highlightedJournalDate = target
+                            }
+                        }
+                        if pendingJournalJump?.id == jump.id {
+                            pendingJournalJump = nil
+                        }
+                    }
+                    .task(id: highlightedJournalDate) {
+                        guard let current = highlightedJournalDate else { return }
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.5)) {
+                            if highlightedJournalDate == current {
+                                highlightedJournalDate = nil
+                            }
+                        }
+                    }
                 }
-                .scrollPosition(id: $journalAnchor, anchor: .top)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -761,8 +866,10 @@ private struct LedgerTab: View {
                         custom: $custom,
                         currentPeriod: period,
                         firstTransactionDate: document.transactions.first?.date,
-                        today: today
-                    ) { sheet = .dates }
+                        today: today,
+                        openCustom: { sheet = .dates },
+                        onSelect: onStatementPeriodChange
+                    )
                     valuation
                     Spacer(minLength: 4)
                     Text(verbatim: store.isSample ? "sample" : document.root)
@@ -854,7 +961,15 @@ private struct LedgerTab: View {
     @ViewBuilder private func statement(_ report: LedgerReport, scope: ReportScope) -> some View {
         StatementSummary(report: report, balance: tab == .balance, period: scope.period, mode: scope.mode,
                          today: today,
-                         selectedCurrency: $chartCurrency, selectedBalanceCurrencies: $balanceCurrencies)
+                         selectedCurrency: $chartCurrency, selectedBalanceCurrencies: $balanceCurrencies,
+                         onSelectMonth: { date in
+                             guard scope.source == store.sourceID else { return }
+                             selectStatementMonth(date)
+                         },
+                         onJumpToDate: { date in
+                             guard scope.source == store.sourceID else { return }
+                             onJumpToJournalDate(date)
+                         })
         ForEach(tab.categories, id: \.self) { category in
             if let root = report.sections[category] {
                 AccountTable(root: root, sign: category.displaySign, preferred: report.preferredCurrency,
@@ -862,6 +977,30 @@ private struct LedgerTab: View {
                     path.append(.init(path: account, scope: scope, range: range, custom: custom, balance: tab == .balance))
                 }
             }
+        }
+    }
+
+    private func selectStatementMonth(_ date: Date) {
+        guard let monthPeriod = LedgerPeriod.calendarMonth(containing: date) else { return }
+        let cal = LedgerDates.calendar
+        let nextRange: LedgerRange
+        let nextCustom: LedgerPeriod
+        if cal.isDate(date, equalTo: today, toGranularity: .month) {
+            nextRange = .month
+            nextCustom = custom
+        } else if let previousMonth = cal.date(byAdding: .month, value: -1, to: today),
+                  cal.isDate(date, equalTo: previousMonth, toGranularity: .month) {
+            nextRange = .lastMonth
+            nextCustom = custom
+        } else {
+            nextRange = .custom
+            nextCustom = monthPeriod
+        }
+        let changed = range != nextRange || custom != nextCustom
+        range = nextRange
+        custom = nextCustom
+        if changed {
+            onStatementPeriodChange(nextRange, nextCustom)
         }
     }
 
@@ -1003,7 +1142,20 @@ private struct LedgerTab: View {
                 .safeAreaInset(edge: .bottom) { writeStatus }
             }
         case .dates:
-            DateRangeSheet(initial: custom) { value in custom = value; range = .custom }
+            DateRangeSheet(initial: custom) { value in
+                let changed = range != .custom || custom != value
+                custom = value
+                range = .custom
+                if changed {
+                    onStatementPeriodChange(.custom, value)
+                }
+            }
+        case .jumpToDate(let source):
+            if source == store.sourceID, let days = presentedJournal?.value, !days.isEmpty {
+                JournalJumpDateSheet(days: days, initialDate: journalAnchor, today: today) { picked in
+                    queuedJournalJump = JournalJumpTarget(id: UUID(), date: picked, source: source, match: .nearest)
+                }
+            }
         case .notices:
             LedgerNoticesView(notices: store.document?.notices ?? [])
         case .acbAccounts:
@@ -1073,13 +1225,17 @@ private struct LedgerPeriodMenu: View {
     var firstTransactionDate: Date?
     var today: Date
     var openCustom: () -> Void
+    var onSelect: ((LedgerRange, LedgerPeriod) -> Void)? = nil
 
     var body: some View {
         let years = LedgerPeriod.previousYears(firstDate: firstTransactionDate, today: today)
         let selectedYear = range == .custom
             ? custom.exactCalendarYear.flatMap { years.contains($0) ? $0 : nil }
             : nil
-        let chipTitle = selectedYear.map(String.init) ?? range.rawValue
+        let selectedMonth = range == .custom && selectedYear == nil ? custom.exactCalendarMonth : nil
+        let chipTitle = selectedYear.map(String.init)
+            ?? selectedMonth.map { $0.formatted(.dateTime.month(.abbreviated).year()) }
+            ?? range.rawValue
 
         Menu {
             ForEach(LedgerRange.allCases) { value in
@@ -1088,8 +1244,10 @@ private struct LedgerPeriodMenu: View {
                         ForEach(years, id: \.self) { year in
                             Button {
                                 if let yearPeriod = LedgerPeriod.calendarYear(year) {
+                                    let changed = range != .custom || custom != yearPeriod
                                     custom = yearPeriod
                                     range = .custom
+                                    if changed { onSelect?(.custom, yearPeriod) }
                                 }
                             } label: {
                                 if selectedYear == year {
@@ -1108,10 +1266,12 @@ private struct LedgerPeriodMenu: View {
                         }
                         openCustom()
                     } else {
+                        let changed = range != value
                         range = value
+                        if changed { onSelect?(value, custom) }
                     }
                 } label: {
-                    if range == value && (value != .custom || selectedYear == nil) {
+                    if range == value && (value != .custom || (selectedYear == nil && selectedMonth == nil)) {
                         Label(value.rawValue, systemImage: "checkmark")
                     } else {
                         Text(value.rawValue)

@@ -954,6 +954,12 @@ struct LedgerPeriod: Hashable, Sendable {
         return .init(start: interval.start, end: LedgerDates.adding(-1, to: interval.end))
     }
 
+    static func calendarMonth(containing date: Date) -> LedgerPeriod? {
+        let cal = LedgerDates.calendar
+        guard let interval = cal.dateInterval(of: .month, for: date) else { return nil }
+        return .init(start: interval.start, end: LedgerDates.adding(-1, to: interval.end))
+    }
+
     var exactCalendarYear: Int? {
         guard let start else { return nil }
         let cal = LedgerDates.calendar
@@ -963,6 +969,15 @@ struct LedgerPeriod: Hashable, Sendable {
               s.month == 1, s.day == 1,
               e.month == 12, e.day == 31 else { return nil }
         return year
+    }
+
+    var exactCalendarMonth: Date? {
+        guard let start else { return nil }
+        let cal = LedgerDates.calendar
+        guard let interval = cal.dateInterval(of: .month, for: start),
+              cal.isDate(start, inSameDayAs: interval.start),
+              cal.isDate(end, inSameDayAs: LedgerDates.adding(-1, to: interval.end)) else { return nil }
+        return interval.start
     }
 
     static func previousYears(firstDate: Date?, today: Date) -> [Int] {

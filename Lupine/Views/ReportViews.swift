@@ -12,6 +12,8 @@ struct StatementSummary: View {
     var today: Date
     @Binding var selectedCurrency: String?
     @Binding var selectedBalanceCurrencies: Set<String>?
+    var onSelectMonth: ((Date) -> Void)? = nil
+    var onJumpToDate: ((Date) -> Void)? = nil
     @State private var scrubbedIndex: Int?
     @State private var scrubbedRange: ClosedRange<Int>?
     @State private var showingBalancePicker = false
@@ -52,8 +54,30 @@ struct StatementSummary: View {
             } else {
                 incomeHeader(currency: incomeCurrency, codes: codes, activeIndex: activeIndex, activeRange: activeRange)
             }
-            StatementPlot(points: report.points, plottedCount: plottedCount, cadence: report.chartCadence, balance: balance,
-                          currencies: plottedCurrencies, selectedIndex: $scrubbedIndex, selectedRange: $scrubbedRange)
+            let doubleTapAction: ((Int) -> Void)? = if report.chartCadence == .monthly, let onSelectMonth {
+                { index in
+                    guard report.points.indices.contains(index) else { return }
+                    onSelectMonth(report.points[index].date)
+                }
+            } else if report.chartCadence == .daily, let onJumpToDate {
+                { index in
+                    guard report.points.indices.contains(index) else { return }
+                    let point = report.points[index]
+                    onJumpToDate(balance ? min(point.date, today) : point.date)
+                }
+            } else {
+                nil
+            }
+            StatementPlot(
+                points: report.points,
+                plottedCount: plottedCount,
+                cadence: report.chartCadence,
+                balance: balance,
+                currencies: plottedCurrencies,
+                selectedIndex: $scrubbedIndex,
+                selectedRange: $scrubbedRange,
+                onDoubleTap: doubleTapAction
+            )
             if balance, let comparison = report.comparison {
                 comparisonBar(comparison, currencies: balanceCodes)
             }
@@ -750,6 +774,7 @@ private struct StatementPlot: View {
     var currencies: [String]
     @Binding var selectedIndex: Int?
     @Binding var selectedRange: ClosedRange<Int>?
+    var onDoubleTap: ((Int) -> Void)? = nil
     @State private var rawSelection: Double?
     @ScaledMetric(relativeTo: .caption2) private var singleHeight = 96.0
     @ScaledMetric(relativeTo: .caption2) private var multiHeight = 116.0
@@ -1021,6 +1046,7 @@ private struct StatementPlot: View {
                             plotMinX: frame.minX - hitMinX,
                             plotWidth: max(1, frame.width),
                             allowsRange: visibleCount >= 2,
+                            allowsDoubleTap: onDoubleTap != nil,
                             valueAtX: { plotX in
                                 let clampedX = min(max(0, plotX), frame.width)
                                 return proxy.value(atX: clampedX, as: Double.self)
@@ -1038,6 +1064,12 @@ private struct StatementPlot: View {
                                     if selectedIndex != nil { selectedIndex = nil }
                                     let resolved = StatementChartRange.resolve(first: first, second: second, count: visibleCount)
                                     if selectedRange != resolved { selectedRange = resolved }
+                                case .doubleTap(let x):
+                                    let clamped = min(max(0, Int(x.rounded())), visibleCount - 1)
+                                    if let onDoubleTap {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onDoubleTap(clamped)
+                                    }
                                 }
                             }
                         )
@@ -1503,11 +1535,13 @@ private struct ChartTouchOverlay: UIViewRepresentable {
         case none
         case single(Double)
         case range(Double, Double)
+        case doubleTap(Double)
     }
 
     let plotMinX: CGFloat
     let plotWidth: CGFloat
     let allowsRange: Bool
+    let allowsDoubleTap: Bool
     let valueAtX: (CGFloat) -> Double?
     let onChange: (Event) -> Void
 
@@ -1530,6 +1564,7 @@ private struct ChartTouchOverlay: UIViewRepresentable {
 
         let recognizer = ChartScrubGestureRecognizer()
         recognizer.allowsRange = allowsRange
+        recognizer.allowsDoubleTap = allowsDoubleTap
         recognizer.delegate = context.coordinator
         recognizer.onOutput = { [weak coordinator = context.coordinator] output in
             coordinator?.handle(output)
@@ -1547,6 +1582,7 @@ private struct ChartTouchOverlay: UIViewRepresentable {
         coordinator.valueAtX = valueAtX
         coordinator.onChange = onChange
         coordinator.recognizer?.allowsRange = allowsRange
+        coordinator.recognizer?.allowsDoubleTap = allowsDoubleTap
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -1586,6 +1622,10 @@ private struct ChartTouchOverlay: UIViewRepresentable {
                 let plotX2 = min(max(0, localX2 - plotMinX), plotWidth)
                 guard let first = valueAtX(plotX1), let second = valueAtX(plotX2) else { return }
                 onChange(.range(first, second))
+            case .doubleTap(let localX):
+                let plotX = min(max(0, localX - plotMinX), plotWidth)
+                guard let value = valueAtX(plotX) else { return }
+                onChange(.doubleTap(value))
             }
         }
 
@@ -1604,6 +1644,7 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
         case none
         case single(CGFloat)
         case range(CGFloat, CGFloat)
+        case doubleTap(CGFloat)
     }
 
     private enum Mode {
@@ -1613,7 +1654,11 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
         case range
     }
 
+    private static let doubleTapMaxInterval: TimeInterval = 0.35
+    private static let doubleTapMaxDistance: CGFloat = 32
+
     var allowsRange = true
+    var allowsDoubleTap = false
     var onOutput: ((Output) -> Void)?
 
     private var mode: Mode = .idle
@@ -1621,6 +1666,7 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
     private var trackedPair: (UITouch, UITouch)?
     private var initialPoint: CGPoint?
     private var holdTimer: Timer?
+    private var lastTap: (time: TimeInterval, point: CGPoint)?
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesBegan(touches, with: event)
@@ -1634,6 +1680,7 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
         }
         if allowsRange && activeTouches.count >= 2 {
             cancelHoldTimer()
+            lastTap = nil
             let first = activeTouches[0]
             let second = activeTouches[1]
             trackedPair = (first, second)
@@ -1643,8 +1690,14 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
             return
         }
         if mode == .idle, let touch = activeTouches.first {
+            let point = touch.location(in: view)
+            if let previous = lastTap,
+               ProcessInfo.processInfo.systemUptime - previous.time > Self.doubleTapMaxInterval
+                || hypot(point.x - previous.point.x, point.y - previous.point.y) > Self.doubleTapMaxDistance {
+                lastTap = nil
+            }
             mode = .pendingSingle
-            initialPoint = touch.location(in: view)
+            initialPoint = point
             scheduleHoldTimer()
         }
     }
@@ -1663,11 +1716,13 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
             let dy = abs(current.y - start.y)
             if dx > 6 && dx > dy * 1.15 {
                 cancelHoldTimer()
+                lastTap = nil
                 mode = .single
                 state = .began
                 onOutput?(.single(current.x))
             } else if dy > 8 && dy > dx * 1.15 {
                 cancelHoldTimer()
+                lastTap = nil
                 mode = .idle
                 state = .failed
             }
@@ -1719,6 +1774,7 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
                       let view = self.view,
                       let touch = self.activeTouches.first else { return }
                 self.holdTimer = nil
+                self.lastTap = nil
                 self.mode = .single
                 self.state = .began
                 self.onOutput?(.single(touch.location(in: view).x))
@@ -1733,6 +1789,7 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
             guard let pair = trackedPair,
                   touches.contains(pair.0) || touches.contains(pair.1) else { return }
             cancelHoldTimer()
+            lastTap = nil
             trackedPair = nil
             mode = .idle
             onOutput?(.none)
@@ -1740,14 +1797,31 @@ private final class ChartScrubGestureRecognizer: UIGestureRecognizer {
         case .single:
             guard activeTouches.isEmpty else { return }
             cancelHoldTimer()
+            lastTap = nil
             mode = .idle
             onOutput?(.none)
             state = cancelled ? .cancelled : .ended
         case .pendingSingle:
             guard activeTouches.isEmpty else { return }
             cancelHoldTimer()
+            let start = initialPoint
             mode = .idle
-            state = cancelled ? .cancelled : .failed
+            if !cancelled, allowsDoubleTap, let view, let end = touches.first?.location(in: view), let start,
+               hypot(end.x - start.x, end.y - start.y) <= 8 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if let previous = lastTap,
+                   now - previous.time <= Self.doubleTapMaxInterval,
+                   hypot(end.x - previous.point.x, end.y - previous.point.y) <= Self.doubleTapMaxDistance {
+                    lastTap = nil
+                    onOutput?(.doubleTap(end.x))
+                    state = .ended
+                    return
+                }
+                lastTap = (now, end)
+            } else {
+                lastTap = nil
+            }
+            state = .failed
         case .idle:
             break
         }

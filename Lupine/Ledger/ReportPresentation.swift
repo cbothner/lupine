@@ -12,6 +12,31 @@ enum LedgerJournalAnchor {
             return left == right ? $0 < $1 : left < right
         }
     }
+
+    /// Resolves a requested calendar date to an existing journal day (exact match, or nearest
+    /// day with equal-distance ties preferring the older day to match `fallback`).
+    static func target(for date: Date, in dates: [Date]) -> Date? {
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        if dates.contains(day) { return day }
+        return fallback(for: day, surviving: dates)
+    }
+
+    /// Resolves a range end date to the latest journal day on or before it,
+    /// falling back to the oldest journal day when all entries are later.
+    static func targetOnOrBefore(for date: Date, in dates: [Date]) -> Date? {
+        let day = LedgerDates.calendar.startOfDay(for: date)
+        var latestOnOrBefore: Date?
+        var oldest: Date?
+        for candidate in dates {
+            if candidate <= day, latestOnOrBefore.map({ candidate > $0 }) ?? true {
+                latestOnOrBefore = candidate
+            }
+            if oldest.map({ candidate < $0 }) ?? true {
+                oldest = candidate
+            }
+        }
+        return latestOnOrBefore ?? oldest
+    }
 }
 
 /// Splits a multi-currency list for compact rows without ever replacing a single item with "+1 more".
