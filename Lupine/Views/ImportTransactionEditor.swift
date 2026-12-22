@@ -348,24 +348,11 @@ struct ImportTransactionEditor: View {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     fieldLabel("Date")
-                    Spacer(minLength: 0)
                     DatePicker("Date", selection: $draft.date, displayedComponents: .date)
                         .labelsHidden()
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 40)
-
-                LedgerRule().padding(.leading, 12)
-
-                HStack(spacing: 10) {
-                    fieldLabel("Flag")
-                    Spacer(minLength: 0)
-                    Picker("Flag", selection: $draft.flag) {
-                        Text("Cleared (*)").tag("*")
-                        Text("Pending (!)").tag("!")
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 210)
+                        .fixedSize()
+                    Spacer(minLength: 8)
+                    LedgerFlagButton(selection: $draft.flag)
                 }
                 .padding(.horizontal, 12)
                 .frame(minHeight: 40)

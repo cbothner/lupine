@@ -9,7 +9,6 @@ struct TransactionForm: View {
     private let editingSource: LedgerSource?
     private let formTitle: String
     private let autoFocusPayee: Bool
-    private let transactionFlag: String
     private let metadataLines: [String]
     private let onCancel: (() -> Void)?
     private let onSaved: (() -> Void)?
@@ -17,6 +16,7 @@ struct TransactionForm: View {
     private let suggestions: LedgerEntrySuggestions
 
     @State private var date: Date
+    @State private var flag: String
     @State private var postings: [LedgerDraftPosting]
     @State private var expandedAnnotations: Set<UUID>
     @State private var accountQueries: [UUID: String] = [:]
@@ -116,7 +116,6 @@ struct TransactionForm: View {
         self.editingSource = editingSource
         self.formTitle = title
         self.autoFocusPayee = autoFocusPayee
-        self.transactionFlag = flag
         self.metadataLines = metadataLines
         self.onCancel = onCancel
         self.onSaved = onSaved
@@ -124,6 +123,7 @@ struct TransactionForm: View {
         let currency = postings.first?.currency ?? document.operatingCurrencies.first ?? "CAD"
         defaultCurrency = currency
         _date = State(initialValue: date)
+        _flag = State(initialValue: flag)
         _postings = State(initialValue: postings)
         _expandedAnnotations = State(initialValue: Set(postings.filter { !$0.annotation.isEmpty }.map(\.id)))
         _payee = State(initialValue: payee)
@@ -266,9 +266,11 @@ struct TransactionForm: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 fieldLabel("Date")
-                Spacer(minLength: 0)
                 DatePicker("Date", selection: $date, displayedComponents: .date)
                     .labelsHidden()
+                    .fixedSize()
+                Spacer(minLength: 8)
+                LedgerFlagButton(selection: $flag)
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 40)
@@ -1066,7 +1068,7 @@ struct TransactionForm: View {
         }
         guard let text = LedgerDraft.formatTransaction(
             date: date,
-            flag: transactionFlag,
+            flag: flag,
             payee: payee,
             memo: memo,
             tags: effectiveTags,
@@ -1086,6 +1088,84 @@ struct TransactionForm: View {
                 if let onSaved { onSaved() } else { dismiss() }
             } catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+struct LedgerFlagButton: View {
+    @Binding var selection: String
+
+    private var title: String? {
+        switch selection {
+        case "*": "Cleared"
+        case "!": "Pending"
+        case "X": "Scheduled"
+        case "P": "Padding"
+        case "S": "Summarize"
+        case "T": "Transfer"
+        case "C": "Conversion"
+        case "U": "Unrealized"
+        case "R": "Returns"
+        case "M": "Merge"
+        case "?": "Unverified"
+        case "&": "Linked"
+        case "%": "Percent"
+        default: nil
+        }
+    }
+
+    private var badgeColor: Color {
+        switch selection {
+        case "*": LedgerStyle.positive
+        case "!": LedgerStyle.clay
+        case "X": LedgerStyle.accent
+        default: LedgerStyle.muted
+        }
+    }
+
+    private var textColor: Color {
+        switch selection {
+        case "!": LedgerStyle.clay
+        case "X": LedgerStyle.accent
+        default: LedgerStyle.ink
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch selection {
+        case "!": LedgerStyle.peach
+        case "X": LedgerStyle.accentTint
+        default: LedgerStyle.inset
+        }
+    }
+
+    var body: some View {
+        let label = title
+        Button {
+            selection = (selection == "*") ? "!" : "*"
+        } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: selection)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(LedgerStyle.background)
+                    .frame(width: 18, height: 18)
+                    .background(badgeColor, in: Circle())
+                if let label {
+                    Text(verbatim: label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(textColor)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, label == nil ? 6 : 10)
+            .frame(height: 30)
+            .background(backgroundColor, in: Capsule())
+            .contentShape(Rectangle().inset(by: -6))
+        }
+        .buttonStyle(LedgerPress())
+        .fixedSize()
+        .accessibilityLabel("Flag: \(label ?? selection)")
+        .accessibilityHint(selection == "*" ? "Switch to Pending" : "Switch to Cleared")
     }
 }
 
